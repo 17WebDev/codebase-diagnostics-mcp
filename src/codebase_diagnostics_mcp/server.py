@@ -747,6 +747,8 @@ async def _oauth_authorize_impl(request: Request) -> Response:
         state=state,
         scope=scope,
         resource=resource,
+        auth_method="email",
+        email_verified=False,
     )
     location = oauth.build_authorize_redirect(redirect_uri, code=auth.code, state=state)
     return RedirectResponse(url=location, status_code=302, headers={"Cache-Control": "no-store"})
@@ -857,8 +859,19 @@ async def oauth_github_callback(request: Request) -> Response:
                 status_code=400,
                 headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
             )
+        csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
         try:
-            result = await github_oauth.complete_github_callback(code=code, state=state)
+            result = await github_oauth.complete_github_callback(
+                code=code,
+                state=state,
+                csrf_cookie=csrf_cookie,
+            )
+        except github_oauth.GitHubOAuthCsrfError as exc:
+            return HTMLResponse(
+                oauth.render_authorize_error_page(str(exc)),
+                status_code=403,
+                headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            )
         except RuntimeError as exc:
             return HTMLResponse(
                 oauth.render_authorize_error_page(str(exc)),
@@ -982,6 +995,9 @@ async def oauth_token(request: Request) -> Response:
         company=str(auth.get("company") or ""),
         client_id=client_id,
         scope=str(auth.get("scope") or "mcp"),
+        sub=str(auth.get("sub") or "") or None,
+        auth_method=str(auth.get("auth_method") or "email"),
+        email_verified=bool(auth.get("email_verified")),
     )
     expires_in = max(0, int(claims.exp) - int(time.time()))
     return JSONResponse(

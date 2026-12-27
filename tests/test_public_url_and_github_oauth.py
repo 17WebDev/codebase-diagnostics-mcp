@@ -231,7 +231,9 @@ def test_authorize_shows_github_ready_when_configured(monkeypatch: pytest.Monkey
     assert 'action="/oauth/github/start"' in html
     assert "Continue with GitHub" in html
     assert "GitHub OAuth is not configured" not in html
-    assert "read-only GitHub access" in html
+    assert "read:user" in html
+    assert "user:email" in html
+    assert "public_repo" not in html or "without <code>public_repo</code>" in html or "no write scopes" in html
 
 
 def test_github_start_rejects_when_unconfigured() -> None:
@@ -277,9 +279,11 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
             captured["token_posts"] += 1
             # Never echo secrets in assertions beyond presence checks.
             assert b"client_secret" in request.content
+            assert b"code_verifier=" in request.content
+            captured["token_body"] = request.content.decode()
             return httpx.Response(
                 200,
-                json={"access_token": "gho_test_access_token_secret", "token_type": "bearer", "scope": "read:user,user:email,public_repo"},
+                json={"access_token": "gho_test_access_token_secret", "token_type": "bearer", "scope": "read:user,user:email"},
             )
         if request.url.path == "/user":
             captured["api_gets"].append("/user")
@@ -359,19 +363,25 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
     assert qs["client_id"] == ["gh-client-id"]
     assert qs["redirect_uri"] == [f"{PREVIEW_BASE}/oauth/github/callback"]
     assert "read:user" in qs["scope"][0]
+    assert "public_repo" not in qs["scope"][0]
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["code_challenge"][0]
     gh_state = qs["state"][0]
     pending = github_oauth.peek_pending_login(gh_state)
     assert pending is not None
     assert pending.attribution is not None
     assert pending.attribution.utm_source == "cursor"
     assert "oneseventech.com/blog/codebase" in pending.attribution.referrer
+    assert pending.github_code_verifier
+    assert oauth.verify_pkce(pending.github_code_verifier, qs["code_challenge"][0])
 
     cb = asyncio.run(
         oauth_github_callback(
             _request(
                 "/oauth/github/callback",
                 query=f"code=gh-code-abc&state={gh_state}",
-                headers=[
+                headers=csrf_headers
+                + [
                     (b"x-forwarded-proto", b"https"),
                     (b"x-forwarded-host", PREVIEW_HOST.encode("ascii")),
                 ],
@@ -386,6 +396,7 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
     assert redir_qs["state"] == ["mcp-state-xyz"]
     assert "code" in redir_qs
     assert captured["token_posts"] == 1
+    assert "code_verifier=" in captured["token_body"]
     assert "/user" in captured["api_gets"]
     assert "/user/emails" in captured["api_gets"]
 
@@ -397,20 +408,23 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
     assert "utm_source=cursor" in notes or captured["lead"].get("utm_source") == "cursor" or "cursor" in notes
     assert "octocat" in notes or captured["lead"].get("github_login") == "octocat"
 
-    # Token bound to identity and used by diagnostic GitHub client (never plaintext in meta).
-    stored = github_oauth.get_github_token_for_identity("eng@acme.io")
+    # Token bound to GitHub user id subject — never to raw email.
+    assert github_oauth.get_github_token_for_identity("eng@acme.io") is None
+    assert github_oauth.get_github_token_for_identity("email:eng@acme.io") is None
+    stored = github_oauth.get_github_token_for_identity("github:1")
     assert stored == "gho_test_access_token_secret"
-    meta = github_oauth.peek_github_token_meta("eng@acme.io")
+    meta = github_oauth.peek_github_token_meta("github:1")
     assert meta is not None
     assert meta["github_login"] == "octocat"
+    assert meta["identity"] == "github:1"
     assert meta["has_token"] is True
     assert "gho_" not in json.dumps(meta)
 
-    # Session-bound usage: tools resolve OAuth token without GITHUB_TOKEN env.
+    # Session-bound usage: tools resolve OAuth token via github:<id> subject only.
     state.set_current_session("sess-gh-oauth")
     sess = state.get_session()
     sess.oauth_email = "eng@acme.io"
-    sess.oauth_sub = "eng@acme.io"
+    sess.oauth_sub = "github:1"
     client = client_from_session()
     assert client.token == "gho_test_access_token_secret"
     # Exercise a GET through MockTransport via sync client — rebuild with transport.
@@ -440,3 +454,204 @@ def test_local_github_token_still_works_without_oauth(monkeypatch: pytest.Monkey
     state.set_current_session("local-stdio")
     client = client_from_session()
     assert client.token == "env_pat_local"
+
+
+def test_default_github_scopes_exclude_public_repo() -> None:
+    scopes = github_oauth.github_oauth_scopes().split()
+    assert "public_repo" not in scopes
+    assert "read:user" in scopes
+    assert "user:email" in scopes
+    assert "repo" not in scopes
+    assert github_oauth.DEFAULT_SCOPES == "read:user user:email"
+
+
+def test_email_sign_in_cannot_use_github_token_for_same_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unverified email-form identity must never resolve a stored GitHub token."""
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    github_oauth.store_github_token(
+        identity="github:42",
+        access_token="gho_secret_for_github_user",
+        github_id=42,
+        github_login="octocat",
+        email="shared@acme.io",
+        company="Acme",
+    )
+    assert github_oauth.get_github_token_for_identity("github:42") == "gho_secret_for_github_user"
+    assert github_oauth.get_github_token_for_identity("shared@acme.io") is None
+    assert github_oauth.get_github_token_for_identity("email:shared@acme.io") is None
+
+    # Email-form MCP session with the same address cannot inherit the GitHub token.
+    state.set_current_session("sess-email-collision")
+    state.bind_or_verify_oauth(
+        "sess-email-collision",
+        sub=state.email_oauth_subject("shared@acme.io"),
+        email="shared@acme.io",
+    )
+    sess = state.get_session()
+    assert sess.oauth_sub == "email:shared@acme.io"
+    assert sess.oauth_email == "shared@acme.io"
+    client = client_from_session()
+    assert client.token is None
+
+    # GitHub-authenticated session still resolves by stable user id.
+    state.set_current_session("sess-github-ok")
+    state.bind_or_verify_oauth(
+        "sess-github-ok",
+        sub=state.github_oauth_subject(42),
+        email="shared@acme.io",
+    )
+    assert client_from_session().token == "gho_secret_for_github_user"
+
+
+def test_hosted_mode_never_falls_back_to_env_github_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", "env_pat_should_not_leak")
+    monkeypatch.setenv("GH_TOKEN", "env_gh_should_not_leak")
+    state.set_current_session("hosted-no-oauth")
+    assert client_from_session().token is None
+    from codebase_diagnostics_mcp.github_client import resolve_token
+
+    assert resolve_token(None) is None
+    assert resolve_token(None, identity="email:ops@acme.io") is None
+
+
+def test_local_mode_still_allows_env_github_token_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "env_gh_local_ok")
+    state.set_current_session("local-fallback")
+    assert client_from_session().token == "env_gh_local_ok"
+
+
+def _start_github_pending(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, list[tuple[bytes, bytes]]]:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    csrf_headers, csrf_qs, csrf_token = _csrf_bits()
+    body = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=mcp-csrf{csrf_qs}"
+    ).encode()
+    start = asyncio.run(
+        oauth_github_start(
+            _request(
+                "/oauth/github/start",
+                method="POST",
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
+            )
+        )
+    )
+    assert start.status_code == 302
+    qs = parse_qs(urlparse(start.headers["location"]).query)
+    return qs["state"][0], csrf_token, csrf_headers
+
+
+def test_github_callback_rejects_missing_csrf_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    gh_state, _csrf_token, _headers = _start_github_pending(monkeypatch)
+    resp = asyncio.run(
+        oauth_github_callback(
+            _request("/oauth/github/callback", query=f"code=gh-code&state={gh_state}")
+        )
+    )
+    assert resp.status_code == 403
+    assert b"CSRF" in resp.body
+
+
+def test_github_callback_rejects_mismatched_csrf_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    gh_state, _csrf_token, _headers = _start_github_pending(monkeypatch)
+    bad_cookie = [(b"cookie", f"{CSRF_COOKIE_NAME}=totally-different-csrf-token-value".encode("ascii"))]
+    resp = asyncio.run(
+        oauth_github_callback(
+            _request(
+                "/oauth/github/callback",
+                query=f"code=gh-code&state={gh_state}",
+                headers=bad_cookie,
+            )
+        )
+    )
+    assert resp.status_code == 403
+    assert b"CSRF" in resp.body
+
+
+def test_github_oauth_pkce_and_csrf_success_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "login/oauth/access_token" in str(request.url):
+            captured["body"] = request.content.decode()
+            return httpx.Response(
+                200,
+                json={"access_token": "gho_pkce_token", "token_type": "bearer", "scope": "read:user,user:email"},
+            )
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "pkce-user", "id": 99, "email": None, "company": "Co"})
+        if request.url.path == "/user/emails":
+            return httpx.Response(
+                200,
+                json=[{"email": "pkce@acme.io", "primary": True, "verified": True}],
+            )
+        if request.url.path == "/user/orgs":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args: Any, **kwargs: Any):
+        kwargs.pop("transport", None)
+        return real_async_client(*args, transport=transport, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    csrf_headers, csrf_qs, _ = _csrf_bits()
+    body = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=mcp-pkce{csrf_qs}"
+    ).encode()
+    start = asyncio.run(
+        oauth_github_start(
+            _request(
+                "/oauth/github/start",
+                method="POST",
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
+            )
+        )
+    )
+    qs = parse_qs(urlparse(start.headers["location"]).query)
+    assert qs["code_challenge_method"] == ["S256"]
+    assert "code_challenge" in qs
+    assert "public_repo" not in qs["scope"][0]
+    gh_state = qs["state"][0]
+    pending = github_oauth.peek_pending_login(gh_state)
+    assert pending is not None
+    assert pending.csrf_token
+    assert pending.github_code_verifier
+    assert oauth.pkce_challenge_s256(pending.github_code_verifier) == qs["code_challenge"][0]
+
+    cb = asyncio.run(
+        oauth_github_callback(
+            _request(
+                "/oauth/github/callback",
+                query=f"code=gh-code-pkce&state={gh_state}",
+                headers=csrf_headers,
+            )
+        )
+    )
+    assert cb.status_code == 302
+    assert "code_verifier=" in captured["body"]
+    assert github_oauth.get_github_token_for_identity("github:99") == "gho_pkce_token"
+    assert github_oauth.get_github_token_for_identity("pkce@acme.io") is None
