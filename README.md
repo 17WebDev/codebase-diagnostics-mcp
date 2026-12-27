@@ -53,7 +53,9 @@ Personal / disposable emails skip CRM/Instantly. Hardening includes CSRF, honeyp
 
 ## Auth for diagnostics
 
-Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`. Tools accept `owner`, `repo`, and optional `ref`.
+**Local / CLI:** pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`. Tools accept `owner`, `repo`, and optional `ref`.
+
+**Hosted GitHub OAuth:** default scopes are identity-only (`read:user user:email`). The write-capable `public_repo` scope is **not** requested. Public repository metadata can be read without write scopes; **private** repository access requires an explicit local token or a separate read-only GitHub App opt-in. In hosted remote mode (`MCP_REMOTE_MODE=1`), process-wide `GITHUB_TOKEN` / `GH_TOKEN` env fallback is disabled so email-only or unauthenticated users cannot inherit a server-level token.
 
 ## Development
 

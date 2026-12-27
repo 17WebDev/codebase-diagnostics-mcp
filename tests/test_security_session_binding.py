@@ -36,7 +36,8 @@ def test_bind_or_verify_oauth_binds_then_rejects_other_caller() -> None:
     state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
     sess = state.peek_session(key)
     assert sess is not None
-    assert sess.oauth_sub == "alice@acme.com"
+    assert sess.oauth_sub == "email:alice@acme.com"
+    assert sess.oauth_email == "alice@acme.com"
 
     state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
 
@@ -50,7 +51,7 @@ def test_bind_or_verify_oauth_binds_then_rejects_other_caller() -> None:
 def test_caller_b_cannot_read_caller_a_findings_via_session_key() -> None:
     key = "http:shared-sid"
     state.set_current_session(key)
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(key, sub="email:alice@acme.com", email="alice@acme.com")
 
     state.INVENTORY["full_name"] = "alice/private-repo"
     state.INVENTORY["secret_note"] = "alice-private"
@@ -73,7 +74,7 @@ def test_caller_b_cannot_read_caller_a_findings_via_session_key() -> None:
 
     sess = state.peek_session(key)
     assert sess is not None
-    assert sess.oauth_sub == "alice@acme.com"
+    assert sess.oauth_sub == "email:alice@acme.com"
     assert sess.inventory.get("secret_note") == "alice-private"
     assert any(f.title == "Alice finding" for f in state.all_findings())
 
@@ -88,7 +89,7 @@ def _gated_ok_app():
 def test_http_gate_returns_403_when_caller_b_reuses_caller_a_session() -> None:
     sid = "mcp-sid-alice"
     key = f"http:{sid}"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(key, sub="email:alice@acme.com", email="alice@acme.com")
 
     alice = _token("alice@acme.com")
     bob = _token("bob@other.com", company="Other Co")
@@ -127,14 +128,15 @@ def test_http_gate_binds_oauth_on_first_authenticated_request() -> None:
         assert resp.status_code == 200
     sess = state.peek_session(f"http:{sid}")
     assert sess is not None
-    assert sess.oauth_sub == "ops@oneseventech.com"
+    assert sess.oauth_sub == "email:ops@oneseventech.com"
+    assert sess.oauth_email == "ops@oneseventech.com"
 
 
 def test_tool_wrapper_rejects_mismatched_oauth_identity() -> None:
     from codebase_diagnostics_mcp.server import _bind_session
 
     key = "http:wrap-sid"
-    state.bind_or_verify_oauth(key, sub="alice@acme.com", email="alice@acme.com")
+    state.bind_or_verify_oauth(key, sub="email:alice@acme.com", email="alice@acme.com")
 
     called = {"n": 0}
 

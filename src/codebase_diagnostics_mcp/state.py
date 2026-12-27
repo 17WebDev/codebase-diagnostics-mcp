@@ -155,13 +155,53 @@ def downloads_store_for_tests() -> BoundedLRU[str, Download]:
     return _downloads
 
 
+def github_oauth_subject(github_id: int | str) -> str:
+    """Stable GitHub-only subject used for token storage and session binding."""
+    return f"github:{int(github_id)}"
+
+
+def email_oauth_subject(email: str) -> str:
+    """Unverified email-form subject namespace (never collides with GitHub subjects)."""
+    return f"email:{(email or '').strip().lower()}"
+
+
+def is_github_oauth_subject(identity: str | None) -> bool:
+    if not identity:
+        return False
+    value = str(identity).strip().lower()
+    if not value.startswith("github:"):
+        return False
+    rest = value[7:]
+    return bool(rest) and rest.isdigit()
+
+
+def is_email_oauth_subject(identity: str | None) -> bool:
+    if not identity:
+        return False
+    value = str(identity).strip().lower()
+    return value.startswith("email:") and "@" in value[6:]
+
+
 def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:
-    for raw in (sub, email):
-        if raw is None:
-            continue
-        value = str(raw).strip().lower()
+    """Resolve the session-binding identity.
+
+    Prefer an explicit ``sub`` (GitHub ``github:<id>`` or email-form ``email:<addr>``).
+    Raw emails are namespaced as ``email:<addr>`` so they can never equal a GitHub
+    subject or address the GitHub token store.
+    """
+    if sub is not None:
+        value = str(sub).strip().lower()
         if value:
+            if is_github_oauth_subject(value) or is_email_oauth_subject(value):
+                return value
+            # Legacy / plain email sub → treat as unverified email-form identity.
+            if "@" in value:
+                return email_oauth_subject(value)
             return value
+    if email is not None:
+        value = str(email).strip().lower()
+        if value:
+            return email_oauth_subject(value)
     return None
 
 
@@ -187,7 +227,14 @@ def bind_or_verify_oauth(
             return sess
         if identity is not None:
             sess.oauth_sub = identity
-            sess.oauth_email = (email or sub or "").strip().lower() or identity
+            # Keep a display/contact email separately; never use it as the token-store key.
+            display_email = (email or "").strip().lower()
+            if display_email and "@" in display_email and not display_email.startswith("email:"):
+                sess.oauth_email = display_email
+            elif is_email_oauth_subject(identity):
+                sess.oauth_email = identity[6:]
+            else:
+                sess.oauth_email = display_email or None
         return sess
 
 

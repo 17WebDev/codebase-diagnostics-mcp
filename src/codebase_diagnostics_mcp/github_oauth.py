@@ -30,6 +30,7 @@ from .oauth import (
     forward_oauth_lead_async,
     normalize_email,
     oauth_lead_payload,
+    pkce_challenge_s256,
 )
 from .public_url import public_base_url
 from .security import (
@@ -37,18 +38,26 @@ from .security import (
     BoundedLRU,
     _env_int,
 )
+from .state import github_oauth_subject, is_github_oauth_subject
 
 logger = logging.getLogger(__name__)
 
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
 GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 GITHUB_API_BASE = "https://api.github.com"
-DEFAULT_SCOPES = "read:user user:email public_repo"
+# Identity-only scopes. ``public_repo`` is intentionally omitted: it grants write
+# access on public repositories. Public repo reads work unauthenticated / with
+# identity scopes; private repos require an explicit local token or read-only App.
+DEFAULT_SCOPES = "read:user user:email"
 PENDING_TTL_SECONDS = 600.0
 TOKEN_STORE_TTL_SECONDS = 86400.0 * 7
 
 DEFAULT_MAX_PENDING = 2_048
 DEFAULT_MAX_GH_TOKENS = 10_000
+
+
+class GitHubOAuthCsrfError(PermissionError):
+    """GitHub OAuth callback CSRF cookie missing or mismatched."""
 
 
 def github_oauth_client_id() -> str:
@@ -86,13 +95,15 @@ class PendingGitHubLogin:
     resource: str | None = None
     attribution: LeadAttribution | None = None
     csrf_token: str = ""
+    # PKCE for the GitHub OAuth leg (distinct from MCP client PKCE above).
+    github_code_verifier: str = ""
     created_at: float = field(default_factory=time.time)
     expires_at: float = field(default_factory=lambda: time.time() + PENDING_TTL_SECONDS)
 
 
 @dataclass
 class StoredGitHubToken:
-    """GitHub access token bound to an MCP OAuth identity (email/sub)."""
+    """GitHub access token bound to a GitHub-only subject (``github:<user_id>``)."""
 
     identity: str
     access_token_enc: str
@@ -187,9 +198,29 @@ def peek_pending_login(state: str) -> PendingGitHubLogin | None:
         return _pending.get(state)
 
 
+def github_token_store_key(
+    *,
+    github_id: int | None = None,
+    identity: str | None = None,
+) -> str | None:
+    """Return the token-store key for a GitHub-only subject, or ``None``.
+
+    Tokens are keyed exclusively by ``github:<user_id>``. Raw emails and
+    ``email:`` subjects never address the store.
+    """
+    if github_id is not None:
+        try:
+            return github_oauth_subject(github_id)
+        except (TypeError, ValueError):
+            return None
+    if identity and is_github_oauth_subject(identity):
+        return str(identity).strip().lower()
+    return None
+
+
 def store_github_token(
     *,
-    identity: str,
+    identity: str = "",
     access_token: str,
     token_type: str = "bearer",
     scope: str = "",
@@ -198,17 +229,23 @@ def store_github_token(
     email: str = "",
     company: str = "",
 ) -> None:
-    identity_key = normalize_email(identity)
+    identity_key = github_token_store_key(github_id=github_id, identity=identity)
     if not identity_key or not access_token:
         return
+    gh_id = github_id
+    if gh_id is None and identity_key.startswith("github:"):
+        try:
+            gh_id = int(identity_key.split(":", 1)[1])
+        except ValueError:
+            gh_id = None
     record = StoredGitHubToken(
         identity=identity_key,
         access_token_enc=encrypt_token(access_token),
         token_type=token_type,
         scope=scope,
         github_login=github_login,
-        github_id=github_id,
-        email=normalize_email(email) or identity_key,
+        github_id=gh_id,
+        email=normalize_email(email),
         company=(company or "").strip(),
     )
     with _lock:
@@ -217,9 +254,15 @@ def store_github_token(
 
 
 def get_github_token_for_identity(identity: str | None) -> str | None:
-    if not identity:
+    """Resolve a stored GitHub token.
+
+    Only GitHub-verified subjects (``github:<user_id>``) succeed. Email-form
+    identities — including a raw email that happens to match a GitHub account —
+    always return ``None``.
+    """
+    key = github_token_store_key(identity=identity)
+    if not key:
         return None
-    key = normalize_email(identity)
     with _lock:
         _purge_tokens()
         row = _tokens.get(key)
@@ -229,9 +272,9 @@ def get_github_token_for_identity(identity: str | None) -> str | None:
 
 
 def peek_github_token_meta(identity: str | None) -> dict[str, Any] | None:
-    if not identity:
+    key = github_token_store_key(identity=identity)
+    if not key:
         return None
-    key = normalize_email(identity)
     with _lock:
         row = _tokens.get(key)
     if row is None:
@@ -247,13 +290,15 @@ def peek_github_token_meta(identity: str | None) -> dict[str, Any] | None:
     }
 
 
-def build_github_authorize_url(state: str) -> str:
+def build_github_authorize_url(state: str, *, code_challenge: str) -> str:
     params = {
         "client_id": github_oauth_client_id(),
         "redirect_uri": github_callback_url(),
         "scope": github_oauth_scopes(),
         "state": state,
         "allow_signup": "true",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
     }
     return f"{GITHUB_AUTHORIZE_URL}?{urlencode(params)}"
 
@@ -277,6 +322,8 @@ def create_pending_and_authorize_url(
             "GITHUB_OAUTH_CLIENT_SECRET, or use email sign-in / local GITHUB_TOKEN."
         )
     state = secrets.token_urlsafe(32)
+    github_code_verifier = secrets.token_urlsafe(64)
+    github_code_challenge = pkce_challenge_s256(github_code_verifier)
     pending = PendingGitHubLogin(
         state=state,
         client_id=client_id,
@@ -288,18 +335,31 @@ def create_pending_and_authorize_url(
         resource=resource,
         attribution=attribution,
         csrf_token=csrf_token,
+        github_code_verifier=github_code_verifier,
     )
     store_pending_login(pending)
-    return state, build_github_authorize_url(state)
+    return state, build_github_authorize_url(state, code_challenge=github_code_challenge)
 
 
-async def exchange_github_code(code: str) -> dict[str, Any]:
+def _verify_github_callback_csrf(*, expected: str, cookie_token: str | None) -> None:
+    if not expected or not cookie_token:
+        raise GitHubOAuthCsrfError("Missing GitHub OAuth CSRF cookie. Restart authorization.")
+    if len(expected) < 16 or len(cookie_token) < 16:
+        raise GitHubOAuthCsrfError("Invalid GitHub OAuth CSRF cookie. Restart authorization.")
+    if not hmac.compare_digest(expected, cookie_token):
+        raise GitHubOAuthCsrfError("GitHub OAuth CSRF validation failed. Restart authorization.")
+
+
+async def exchange_github_code(code: str, *, code_verifier: str) -> dict[str, Any]:
     """Exchange an authorization code for a GitHub access token (never log the token)."""
+    if not code_verifier:
+        raise RuntimeError("Missing GitHub OAuth PKCE code_verifier.")
     payload = {
         "client_id": github_oauth_client_id(),
         "client_secret": github_oauth_client_secret(),
         "code": code,
         "redirect_uri": github_callback_url(),
+        "code_verifier": code_verifier,
     }
     headers = {"Accept": "application/json", "User-Agent": "codebase-diagnostics-mcp/0.1.0"}
     async with httpx.AsyncClient(timeout=WEBHOOK_TIMEOUT_SECONDS) as client:
@@ -391,13 +451,15 @@ async def complete_github_callback(
     *,
     code: str,
     state: str,
+    csrf_cookie: str | None = None,
 ) -> dict[str, Any]:
-    """Validate state, exchange code, store token, create MCP auth code, return redirect info."""
+    """Validate state + CSRF, exchange code (PKCE), store token, create MCP auth code."""
     pending = consume_pending_login(state)
     if pending is None:
         raise RuntimeError("Invalid or expired GitHub OAuth state. Restart authorization.")
+    _verify_github_callback_csrf(expected=pending.csrf_token, cookie_token=csrf_cookie)
 
-    token_resp = await exchange_github_code(code)
+    token_resp = await exchange_github_code(code, code_verifier=pending.github_code_verifier)
     access_token = str(token_resp.get("access_token") or "")
     if not access_token:
         raise RuntimeError("GitHub did not return an access token.")
@@ -405,18 +467,22 @@ async def complete_github_callback(
     email = normalize_email(str(identity.get("email") or ""))
     company = str(identity.get("company") or "GitHub").strip()
     login = str(identity.get("login") or "")
+    if identity.get("id") is None:
+        raise RuntimeError("GitHub account has no stable user id. Restart authorization.")
+    github_id = int(identity["id"])
+    github_sub = github_oauth_subject(github_id)
     if not email:
         raise RuntimeError(
             "GitHub account has no verified email. Add a verified email on GitHub or use email sign-in."
         )
 
     store_github_token(
-        identity=email,
+        identity=github_sub,
         access_token=access_token,
         token_type=str(token_resp.get("token_type") or "bearer"),
         scope=str(token_resp.get("scope") or github_oauth_scopes()),
         github_login=login,
-        github_id=int(identity["id"]) if identity.get("id") is not None else None,
+        github_id=github_id,
         email=email,
         company=company,
     )
@@ -488,13 +554,17 @@ async def complete_github_callback(
         state=pending.mcp_state,
         scope=pending.scope,
         resource=pending.resource,
+        sub=github_sub,
+        auth_method="github",
+        email_verified=True,
     )
     redirect_url = build_authorize_redirect(
         pending.redirect_uri, code=auth.code, state=pending.mcp_state
     )
     logger.info(
-        "github_oauth_complete login=%s email=%s company=%s lead_sent=%s",
+        "github_oauth_complete login=%s sub=%s email=%s company=%s lead_sent=%s",
         login,
+        github_sub,
         email,
         company,
         bool(isinstance(lead, dict) and lead.get("sent")),
@@ -504,6 +574,8 @@ async def complete_github_callback(
         "email": email,
         "company": company,
         "github_login": login,
+        "github_id": github_id,
+        "sub": github_sub,
         "lead": lead_view,
         "auth_code": auth.code,
     }

@@ -1,8 +1,9 @@
 """Read-only GitHub REST client for codebase diagnostics.
 
 Only GET requests are issued. Never creates, updates, or deletes repository
-resources. Auth via ``token`` argument, session connection, or ``GITHUB_TOKEN`` /
-``GH_TOKEN`` environment variables.
+resources. Auth via ``token`` argument, session-bound GitHub OAuth subject
+(``github:<user_id>``), or ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables
+in local/non-hosted mode only (disabled when ``MCP_REMOTE_MODE`` is set).
 """
 
 from __future__ import annotations
@@ -103,8 +104,13 @@ def parse_owner_repo(value: str) -> tuple[str, str]:
 def resolve_token(token: str | None = None, *, identity: str | None = None) -> str | None:
     """Resolve a GitHub token without logging or returning secrets to callers beyond use.
 
-    Preference: explicit ``token`` → session-bound GitHub OAuth token for
-    ``identity`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env (local CLI).
+    Preference: explicit ``token`` → session-bound GitHub OAuth token for a
+    GitHub-only ``identity`` (``github:<user_id>``) → ``GITHUB_TOKEN`` /
+    ``GH_TOKEN`` env (local CLI / non-hosted only).
+
+    In hosted remote mode (``MCP_REMOTE_MODE``) the process-wide env fallback is
+    disabled so unauthenticated or email-only users cannot inherit a server-level
+    GitHub token.
     """
     if token and str(token).strip():
         return str(token).strip()
@@ -117,6 +123,10 @@ def resolve_token(token: str | None = None, *, identity: str | None = None) -> s
                 return oauth_token
         except Exception:
             pass
+    from .state import is_remote_mode
+
+    if is_remote_mode():
+        return None
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         raw = os.environ.get(name, "").strip()
         if raw:
@@ -313,7 +323,10 @@ def client_from_session(token: str | None = None) -> GitHubClient:
     from . import state
 
     sess = state.get_session()
-    identity = sess.oauth_email or sess.oauth_sub
+    # Token lookup uses the namespaced OAuth subject only (github:<id>).
+    # Never fall back to oauth_email — email-form identities must not resolve
+    # stored GitHub OAuth tokens even when the addresses match.
+    identity = sess.oauth_sub
     conn = sess.connection
     if token:
         return GitHubClient(token)

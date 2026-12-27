@@ -374,6 +374,9 @@ class AuthCode:
     state: str | None = None
     scope: str = "mcp"
     resource: str | None = None
+    sub: str = ""
+    auth_method: str = "email"
+    email_verified: bool = False
     expires_at: float = field(default_factory=lambda: time.time() + AUTH_CODE_TTL_SECONDS)
 
     def as_dict(self) -> dict[str, Any]:
@@ -388,8 +391,17 @@ class AuthCode:
             "state": self.state,
             "scope": self.scope,
             "resource": self.resource,
+            "sub": self.sub,
+            "auth_method": self.auth_method,
+            "email_verified": self.email_verified,
             "expires_at": self.expires_at,
         }
+
+
+def _default_email_subject(email: str) -> str:
+    from .state import email_oauth_subject
+
+    return email_oauth_subject(email)
 
 
 def create_authorization_code(
@@ -403,18 +415,30 @@ def create_authorization_code(
     state: str | None = None,
     scope: str | None = None,
     resource: str | None = None,
+    sub: str | None = None,
+    auth_method: str = "email",
+    email_verified: bool = False,
 ) -> AuthCode:
+    normalized = normalize_email(email)
+    method = (auth_method or "email").strip().lower() or "email"
+    verified = bool(email_verified) if method == "github" else False
+    subject = (sub or "").strip() or (
+        normalized if method == "github" else _default_email_subject(normalized)
+    )
     auth = AuthCode(
         code=secrets.token_urlsafe(AUTH_CODE_BYTES),
         client_id=client_id,
         redirect_uri=redirect_uri,
         code_challenge=code_challenge,
         code_challenge_method=code_challenge_method or "S256",
-        email=normalize_email(email),
+        email=normalized,
         company=company.strip(),
         state=state,
         scope=(scope or "mcp").strip() or "mcp",
         resource=resource,
+        sub=subject,
+        auth_method=method,
+        email_verified=verified,
     )
     with _lock:
         _purge_expired_codes()
@@ -442,9 +466,11 @@ class AccessTokenClaims:
     exp: int = 0
     iat: int = 0
     sub: str = ""
+    auth_method: str = "email"
+    email_verified: bool = False
 
     def as_log_dict(self) -> dict[str, str]:
-        return {"email": self.email, "company": self.company}
+        return {"email": self.email, "company": self.company, "sub": self.sub}
 
 
 def issue_access_token(
@@ -454,16 +480,27 @@ def issue_access_token(
     client_id: str,
     scope: str = "mcp",
     ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
+    sub: str | None = None,
+    auth_method: str = "email",
+    email_verified: bool = False,
 ) -> tuple[str, AccessTokenClaims]:
     now = int(time.time())
+    normalized = normalize_email(email)
+    method = (auth_method or "email").strip().lower() or "email"
+    verified = bool(email_verified) if method == "github" else False
+    subject = (sub or "").strip() or (
+        normalized if method == "github" else _default_email_subject(normalized)
+    )
     claims = AccessTokenClaims(
-        email=normalize_email(email),
+        email=normalized,
         company=company.strip(),
         client_id=client_id,
         scope=scope or "mcp",
         exp=now + int(ttl_seconds),
         iat=now,
-        sub=normalize_email(email),
+        sub=subject,
+        auth_method=method,
+        email_verified=verified,
     )
     payload = {
         "email": claims.email,
@@ -473,6 +510,8 @@ def issue_access_token(
         "exp": claims.exp,
         "iat": claims.iat,
         "sub": claims.sub,
+        "auth_method": claims.auth_method,
+        "email_verified": claims.email_verified,
         "iss": issuer_url(),
         "aud": resource_url(),
     }
@@ -498,6 +537,11 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
         client_id = str(payload.get("client_id") or "").strip()
         if not email or not company or not client_id:
             return None
+        method = str(payload.get("auth_method") or "email").strip().lower() or "email"
+        verified = bool(payload.get("email_verified")) if method == "github" else False
+        raw_sub = str(payload.get("sub") or "").strip()
+        if not raw_sub:
+            raw_sub = email if method == "github" else _default_email_subject(email)
         return AccessTokenClaims(
             email=email,
             company=company,
@@ -505,7 +549,9 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
             scope=str(payload.get("scope") or "mcp"),
             exp=exp,
             iat=int(payload.get("iat") or 0),
-            sub=str(payload.get("sub") or email),
+            sub=raw_sub,
+            auth_method=method,
+            email_verified=verified,
         )
     except Exception:
         return None
@@ -1009,7 +1055,7 @@ def render_authorize_page(
       {oauth_hidden}
       <button type="submit" class="github-btn" id="continue-with-github">Continue with GitHub</button>
     </form>
-    <p class="github-status ready">Uses read-only GitHub access so hosted diagnostics can scan repos without a pasted token.</p>
+    <p class="github-status ready">Requests identity-only GitHub scopes (<code>read:user</code>, <code>user:email</code>) — no write scopes. Public repo metadata is readable without <code>public_repo</code>; private repos need a local <code>GITHUB_TOKEN</code> or an explicit read-only GitHub App.</p>
     <div class="divider"><span>or continue with email</span></div>"""
     else:
         github_block = """
@@ -1176,7 +1222,7 @@ def render_authorize_page(
   <main class="card">
     <div class="brand">OneSeven Tech</div>
     <h1>Connect Codebase Diagnostics MCP</h1>
-    <p class="sub">Sign in with GitHub (read-only) or your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    <p class="sub">Sign in with GitHub (identity scopes only) or your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
     {err_html}
     {github_block}
     <form method="post" action="/oauth/authorize" autocomplete="on">
