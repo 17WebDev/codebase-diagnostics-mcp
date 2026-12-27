@@ -18,8 +18,10 @@ from codebase_diagnostics_mcp.github_client import GitHubClient, client_from_ses
 from codebase_diagnostics_mcp.public_url import (
     AWS_DIAGNOSTICS_HOST,
     DEFAULT_PUBLIC_BASE_URL,
+    bind_request_public_base,
     clear_request_public_base,
     derive_public_base_from_request,
+    is_trusted_public_host,
     public_base_url,
     set_request_public_base,
 )
@@ -190,6 +192,94 @@ def test_request_forwarded_host_drives_discovery(monkeypatch: pytest.MonkeyPatch
 def test_explicit_env_overrides_request_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_PUBLIC_BASE_URL", TEST_BASE)
     set_request_public_base(PREVIEW_BASE)
+    assert public_base_url() == TEST_BASE
+    clear_request_public_base()
+
+
+def test_spoofed_x_forwarded_host_evil_example_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spoofed X-Forwarded-Host must not drive OAuth / resource URLs."""
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    clear_request_public_base()
+
+    assert not is_trusted_public_host("evil.example")
+
+    headers = [
+        (b"x-forwarded-proto", b"https"),
+        (b"x-forwarded-host", b"evil.example"),
+        (b"host", PREVIEW_HOST.encode("ascii")),
+    ]
+    req = _request(
+        "/.well-known/oauth-authorization-server",
+        headers=headers,
+        host=PREVIEW_HOST,
+    )
+    # Trusted Host wins; spoofed forwarded host is ignored.
+    assert derive_public_base_from_request(req) == PREVIEW_BASE
+    assert "evil.example" not in derive_public_base_from_request(req)
+
+    resp = asyncio.run(oauth_authorization_server(req))
+    body = json.loads(resp.body.decode())
+    assert body["issuer"] == PREVIEW_BASE
+    assert "evil.example" not in json.dumps(body)
+
+    # When both Host and X-Forwarded-Host are untrusted, fall back to default.
+    evil_only = _request(
+        "/.well-known/oauth-protected-resource",
+        headers=[
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-host", b"evil.example"),
+            (b"host", b"evil.example"),
+        ],
+        host="evil.example",
+    )
+    assert derive_public_base_from_request(evil_only) == ""
+    assert bind_request_public_base(evil_only) == DEFAULT_PUBLIC_BASE_URL
+    clear_request_public_base()
+
+    resp2 = asyncio.run(oauth_protected_resource(evil_only))
+    body2 = json.loads(resp2.body.decode())
+    assert body2["resource"] == f"{DEFAULT_PUBLIC_BASE_URL}/mcp"
+    assert "evil.example" not in json.dumps(body2)
+
+
+def test_mcp_allowed_hosts_trusts_custom_forwarded_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "custom.example.com,staging.example.com:*")
+    clear_request_public_base()
+
+    assert is_trusted_public_host("custom.example.com")
+    assert is_trusted_public_host("staging.example.com:8443")
+    assert not is_trusted_public_host("evil.example")
+
+    headers = [
+        (b"x-forwarded-proto", b"https"),
+        (b"x-forwarded-host", b"custom.example.com"),
+        (b"host", b"127.0.0.1:10000"),
+    ]
+    req = _request(
+        "/.well-known/oauth-authorization-server",
+        headers=headers,
+        host="127.0.0.1:10000",
+    )
+    assert derive_public_base_from_request(req) == "https://custom.example.com"
+
+
+def test_bind_prefers_mcp_public_base_url_over_forwarded_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", TEST_BASE)
+    headers = [
+        (b"x-forwarded-proto", b"https"),
+        (b"x-forwarded-host", PREVIEW_HOST.encode("ascii")),
+        (b"host", PREVIEW_HOST.encode("ascii")),
+    ]
+    req = _request("/", headers=headers, host=PREVIEW_HOST)
+    assert bind_request_public_base(req) == TEST_BASE
     assert public_base_url() == TEST_BASE
     clear_request_public_base()
 

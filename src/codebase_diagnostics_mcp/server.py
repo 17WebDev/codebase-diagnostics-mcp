@@ -1073,76 +1073,86 @@ class McpOAuthGate:
             await self.app(scope, receive, send)
             return
 
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
-        claims = oauth.claims_from_authorization_header(headers.get("authorization"))
+        # Resolve public base for WWW-Authenticate resource_metadata using the
+        # same helper as OAuth discovery (MCP_PUBLIC_BASE_URL, then validated
+        # request host — never a blind X-Forwarded-Host spoof).
+        request = Request(scope, receive)
+        bind_request_public_base(request)
+        try:
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []
+            }
+            claims = oauth.claims_from_authorization_header(headers.get("authorization"))
 
-        if oauth.require_oauth() and claims is None:
-            www = oauth.www_authenticate_header()
-            await _send_json_error(
-                send,
-                status=401,
-                payload={"error": "invalid_token", "error_description": "Authentication required"},
-                extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
-            )
-            return
-
-        # Cross-customer session lock: reject hijacked mcp-session-id reuse.
-        sid = (headers.get("mcp-session-id") or "").strip()
-        if sid:
-            sess = state.peek_session(f"http:{sid}")
-            if sess is not None and sess.oauth_sub:
-                caller = state.oauth_identity_key(
-                    sub=claims.sub if claims else None,
-                    email=claims.email if claims else None,
+            if oauth.require_oauth() and claims is None:
+                www = oauth.www_authenticate_header()
+                await _send_json_error(
+                    send,
+                    status=401,
+                    payload={"error": "invalid_token", "error_description": "Authentication required"},
+                    extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
                 )
-                if claims is None or caller is None:
-                    www = oauth.www_authenticate_header()
-                    await _send_json_error(
-                        send,
-                        status=401,
-                        payload={
-                            "error": "invalid_token",
-                            "error_description": "This MCP session requires the bound OAuth Bearer token",
-                        },
-                        extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
-                    )
-                    return
-                if caller != sess.oauth_sub:
-                    await _send_json_error(
-                        send,
-                        status=403,
-                        payload={
-                            "error": "forbidden",
-                            "error_description": "OAuth identity does not match the identity bound to this MCP session",
-                        },
-                    )
-                    return
+                return
 
-        if claims is not None:
-            # Stash for downstream introspection / tests; tool wrappers also decode the header.
-            scope.setdefault("state", {})
-            if isinstance(scope["state"], dict):
-                scope["state"]["oauth_claims"] = claims
-            # Bind identity early on authenticated requests (even before tools run).
+            # Cross-customer session lock: reject hijacked mcp-session-id reuse.
+            sid = (headers.get("mcp-session-id") or "").strip()
             if sid:
-                try:
-                    state.bind_or_verify_oauth(
-                        f"http:{sid}",
-                        sub=claims.sub,
-                        email=claims.email,
+                sess = state.peek_session(f"http:{sid}")
+                if sess is not None and sess.oauth_sub:
+                    caller = state.oauth_identity_key(
+                        sub=claims.sub if claims else None,
+                        email=claims.email if claims else None,
                     )
-                except state.SessionAccessDenied:
-                    await _send_json_error(
-                        send,
-                        status=403,
-                        payload={
-                            "error": "forbidden",
-                            "error_description": "OAuth identity does not match the identity bound to this MCP session",
-                        },
-                    )
-                    return
+                    if claims is None or caller is None:
+                        www = oauth.www_authenticate_header()
+                        await _send_json_error(
+                            send,
+                            status=401,
+                            payload={
+                                "error": "invalid_token",
+                                "error_description": "This MCP session requires the bound OAuth Bearer token",
+                            },
+                            extra_headers=[(b"www-authenticate", www.encode("latin-1"))],
+                        )
+                        return
+                    if caller != sess.oauth_sub:
+                        await _send_json_error(
+                            send,
+                            status=403,
+                            payload={
+                                "error": "forbidden",
+                                "error_description": "OAuth identity does not match the identity bound to this MCP session",
+                            },
+                        )
+                        return
 
-        await self.app(scope, receive, send)
+            if claims is not None:
+                # Stash for downstream introspection / tests; tool wrappers also decode the header.
+                scope.setdefault("state", {})
+                if isinstance(scope["state"], dict):
+                    scope["state"]["oauth_claims"] = claims
+                # Bind identity early on authenticated requests (even before tools run).
+                if sid:
+                    try:
+                        state.bind_or_verify_oauth(
+                            f"http:{sid}",
+                            sub=claims.sub,
+                            email=claims.email,
+                        )
+                    except state.SessionAccessDenied:
+                        await _send_json_error(
+                            send,
+                            status=403,
+                            payload={
+                                "error": "forbidden",
+                                "error_description": "OAuth identity does not match the identity bound to this MCP session",
+                            },
+                        )
+                        return
+
+            await self.app(scope, receive, send)
+        finally:
+            clear_request_public_base()
 
 
 def streamable_http_app():

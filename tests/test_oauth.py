@@ -480,6 +480,89 @@ def test_mcp_requires_bearer_when_require_oauth_true(monkeypatch: pytest.MonkeyP
         assert resp.json()["error"] == "invalid_token"
 
 
+def test_mcp_401_www_authenticate_uses_resolved_public_base_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unauthenticated POST /mcp must build resource_metadata from the resolved public base.
+
+    Honors MCP_PUBLIC_BASE_URL first; otherwise uses the validated request host
+    (not a hardcoded unmatched default when the request host is trusted).
+    """
+    from codebase_diagnostics_mcp.public_url import clear_request_public_base
+
+    preview_host = "codebase-diagnostics-mcp-pr9-preview.onrender.com"
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "true")
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    clear_request_public_base()
+
+    with TestClient(_gated_ok_app()) as client:
+        resp = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={
+                "Host": preview_host,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": preview_host,
+            },
+        )
+    assert resp.status_code == 401
+    www = resp.headers.get("www-authenticate", "")
+    assert www.startswith("Bearer ")
+    expected = f'Bearer resource_metadata="https://{preview_host}/.well-known/oauth-protected-resource"'
+    assert www == expected
+    assert "evil.example" not in www
+    # Must not silently advertise a different default host when request host is trusted.
+    assert "codebase-diagnostics-mcp.onrender.com" not in www
+
+
+def test_mcp_401_www_authenticate_ignores_spoofed_x_forwarded_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codebase_diagnostics_mcp.public_url import DEFAULT_PUBLIC_BASE_URL, clear_request_public_base
+
+    trusted_host = "codebase-diagnostics-mcp.onrender.com"
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "true")
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    clear_request_public_base()
+
+    with TestClient(_gated_ok_app()) as client:
+        resp = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={
+                "Host": trusted_host,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "evil.example",
+            },
+        )
+    assert resp.status_code == 401
+    www = resp.headers.get("www-authenticate", "")
+    assert "evil.example" not in www
+    assert (
+        f'resource_metadata="https://{trusted_host}/.well-known/oauth-protected-resource"' in www
+    )
+
+    # Env override still wins over any request host (trusted or spoofed).
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", DEFAULT_PUBLIC_BASE_URL)
+    with TestClient(_gated_ok_app()) as client:
+        resp2 = client.post(
+            "/mcp",
+            content=b"{}",
+            headers={
+                "Host": "codebase-diagnostics-mcp-pr9-preview.onrender.com",
+                "X-Forwarded-Host": "evil.example",
+            },
+        )
+    assert resp2.status_code == 401
+    www2 = resp2.headers.get("www-authenticate", "")
+    assert "evil.example" not in www2
+    assert (
+        f'resource_metadata="{DEFAULT_PUBLIC_BASE_URL}/.well-known/oauth-protected-resource"'
+        in www2
+    )
+
+
 def test_mcp_accepts_valid_bearer_when_require_oauth_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "true")
     token, claims = oauth.issue_access_token(
