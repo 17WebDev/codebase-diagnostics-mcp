@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codebase-diagnostics-mcp"
+version = "0.1.0"
+description = "OneSeven Tech Codebase Diagnostics MCP server: read-only GitHub engineering audit, technical debt, due diligence, QA maturity, DORA, and stack inventory."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+license-files = []
+authors = [{ name = "OneSeven Tech" }]
+keywords = [
+  "mcp",
+  "github",
+  "diagnostics",
+  "technical-debt",
+  "due-diligence",
+  "dora",
+  "model-context-protocol",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: Other/Proprietary License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "mcp[cli]>=1.12.0,<2",
+  "httpx>=0.27",
+  "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyyaml>=6"]
+
+[project.scripts]
+codebase-diagnostics-mcp = "codebase_diagnostics_mcp.server:main"
+
+[project.urls]
+Homepage = "https://oneseventech.com"
+"Review Your Findings" = "https://oneseventech.com/call"
+Repository = "https://github.com/17WebDev/codebase-diagnostics-mcp"
+Issues = "https://github.com/17WebDev/codebase-diagnostics-mcp/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codebase_diagnostics_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/codebase_diagnostics_mcp/ui/dashboard.html" = "codebase_diagnostics_mcp/ui/dashboard.html"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/pyproject.toml",
+  "/README.md",
+  "/server.json",
+  "/Dockerfile",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

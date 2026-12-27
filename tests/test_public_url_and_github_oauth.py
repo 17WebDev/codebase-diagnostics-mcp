@@ -1,0 +1,442 @@
+"""OAuth discovery host binding + GitHub OAuth flow tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from starlette.requests import Request
+
+from codebase_diagnostics_mcp import github_oauth, oauth, state
+from codebase_diagnostics_mcp.attribution import LeadAttribution
+from codebase_diagnostics_mcp.github_client import GitHubClient, client_from_session
+from codebase_diagnostics_mcp.public_url import (
+    AWS_DIAGNOSTICS_HOST,
+    DEFAULT_PUBLIC_BASE_URL,
+    clear_request_public_base,
+    derive_public_base_from_request,
+    public_base_url,
+    set_request_public_base,
+)
+from codebase_diagnostics_mcp.security import CSRF_COOKIE_NAME, CSRF_FORM_FIELD, reset_rate_limiters_for_tests
+from codebase_diagnostics_mcp.server import (
+    oauth_authorization_server,
+    oauth_authorize,
+    oauth_github_callback,
+    oauth_github_start,
+    oauth_protected_resource,
+    oauth_register,
+)
+
+
+PREVIEW_HOST = "codebase-diagnostics-mcp-pr1-preview.onrender.com"
+PREVIEW_BASE = f"https://{PREVIEW_HOST}"
+TEST_BASE = "https://codebase-diagnostics-mcp.onrender.com"
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
+    monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.delenv("GITHUB_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GITHUB_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_OAUTH_SCOPES", raising=False)
+    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
+    monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    oauth.reset_oauth_state_for_tests()
+    github_oauth.reset_github_oauth_for_tests()
+    reset_rate_limiters_for_tests()
+    state.reset_sessions_for_tests()
+    clear_request_public_base()
+    yield
+    oauth.reset_oauth_state_for_tests()
+    github_oauth.reset_github_oauth_for_tests()
+    reset_rate_limiters_for_tests()
+    state.reset_sessions_for_tests()
+    clear_request_public_base()
+
+
+def _request(
+    path: str,
+    *,
+    method: str = "GET",
+    query: str = "",
+    body: bytes = b"",
+    content_type: str | None = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
+    host: str = "codebase-diagnostics-mcp.onrender.com",
+) -> Request:
+    hdrs: list[tuple[bytes, bytes]] = list(headers or [])
+    if not any(k.lower() == b"host" for k, _ in hdrs):
+        hdrs.append((b"host", host.encode("ascii")))
+    if content_type:
+        hdrs.append((b"content-type", content_type.encode("latin-1")))
+    if body and not any(k.lower() == b"content-length" for k, _ in hdrs):
+        hdrs.append((b"content-length", str(len(body)).encode("ascii")))
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "https",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query.encode("ascii"),
+            "headers": hdrs,
+            "client": ("127.0.0.1", 123),
+            "server": (host, 443),
+        },
+        receive,
+    )
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    return verifier, oauth.pkce_challenge_s256(verifier)
+
+
+def _register_client(redirect_uri: str = "http://127.0.0.1:8765/callback") -> dict:
+    body = json.dumps(
+        {
+            "client_name": "Pytest MCP Client",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+    ).encode()
+    resp = asyncio.run(
+        oauth_register(_request("/oauth/register", method="POST", body=body, content_type="application/json"))
+    )
+    assert resp.status_code == 201
+    return json.loads(resp.body.decode())
+
+
+def _csrf_bits() -> tuple[list[tuple[bytes, bytes]], str, str]:
+    token = secrets.token_urlsafe(32)
+    return (
+        [(b"cookie", f"{CSRF_COOKIE_NAME}={token}".encode("ascii"))],
+        f"&{CSRF_FORM_FIELD}={token}",
+        token,
+    )
+
+
+# --- public URL / discovery -------------------------------------------------
+
+
+def test_default_public_base_never_aws_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    clear_request_public_base()
+    base = public_base_url()
+    assert base == DEFAULT_PUBLIC_BASE_URL
+    assert AWS_DIAGNOSTICS_HOST not in base
+    assert "oneseventech.com" not in base or "www.oneseventech.com" in base  # product pages OK elsewhere
+    assert "mcp.oneseventech.com" not in base
+
+
+def test_env_aws_host_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", f"https://{AWS_DIAGNOSTICS_HOST}")
+    clear_request_public_base()
+    assert public_base_url() == DEFAULT_PUBLIC_BASE_URL
+
+
+def test_request_forwarded_host_drives_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
+    headers = [
+        (b"x-forwarded-proto", b"https"),
+        (b"x-forwarded-host", PREVIEW_HOST.encode("ascii")),
+        (b"host", PREVIEW_HOST.encode("ascii")),
+    ]
+    req = _request("/.well-known/oauth-authorization-server", headers=headers, host=PREVIEW_HOST)
+    assert derive_public_base_from_request(req) == PREVIEW_BASE
+
+    resp = asyncio.run(oauth_authorization_server(req))
+    body = json.loads(resp.body.decode())
+    assert body["issuer"] == PREVIEW_BASE
+    assert body["authorization_endpoint"] == f"{PREVIEW_BASE}/oauth/authorize"
+    assert body["token_endpoint"] == f"{PREVIEW_BASE}/oauth/token"
+    assert AWS_DIAGNOSTICS_HOST not in json.dumps(body)
+
+    resp2 = asyncio.run(
+        oauth_protected_resource(
+            _request(
+                "/.well-known/oauth-protected-resource",
+                headers=headers,
+                host=PREVIEW_HOST,
+            )
+        )
+    )
+    body2 = json.loads(resp2.body.decode())
+    assert body2["resource"] == f"{PREVIEW_BASE}/mcp"
+    assert body2["authorization_servers"] == [PREVIEW_BASE]
+    assert AWS_DIAGNOSTICS_HOST not in json.dumps(body2)
+
+
+def test_explicit_env_overrides_request_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", TEST_BASE)
+    set_request_public_base(PREVIEW_BASE)
+    assert public_base_url() == TEST_BASE
+    clear_request_public_base()
+
+
+# --- authorize UI / unconfigured GitHub ------------------------------------
+
+
+def test_authorize_shows_github_unconfigured_status() -> None:
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=xyz"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    html = resp.body.decode()
+    assert "Continue with GitHub" in html
+    assert "GitHub OAuth is not configured" in html
+    assert "GITHUB_OAUTH_CLIENT_ID" in html
+    assert 'id="continue-with-github"' in html
+    assert "disabled" in html
+
+
+def test_authorize_shows_github_ready_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    query = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=xyz"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    html = resp.body.decode()
+    assert 'action="/oauth/github/start"' in html
+    assert "Continue with GitHub" in html
+    assert "GitHub OAuth is not configured" not in html
+    assert "read-only GitHub access" in html
+
+
+def test_github_start_rejects_when_unconfigured() -> None:
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    csrf_headers, csrf_qs, _ = _csrf_bits()
+    body = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=xyz{csrf_qs}"
+    ).encode()
+    resp = asyncio.run(
+        oauth_github_start(
+            _request(
+                "/oauth/github/start",
+                method="POST",
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers,
+            )
+        )
+    )
+    assert resp.status_code == 503
+    assert b"GitHub OAuth is not configured" in resp.body
+
+
+# --- full GitHub OAuth flow -------------------------------------------------
+
+
+def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client-id")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-client-secret")
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://crm.example.test/leads")
+
+    captured: dict[str, Any] = {"lead": None, "token_posts": 0, "api_gets": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and "login/oauth/access_token" in url:
+            captured["token_posts"] += 1
+            # Never echo secrets in assertions beyond presence checks.
+            assert b"client_secret" in request.content
+            return httpx.Response(
+                200,
+                json={"access_token": "gho_test_access_token_secret", "token_type": "bearer", "scope": "read:user,user:email,public_repo"},
+            )
+        if request.url.path == "/user":
+            captured["api_gets"].append("/user")
+            return httpx.Response(
+                200,
+                json={"login": "octocat", "id": 1, "email": None, "company": "@acme-corp", "name": "Octo Cat"},
+            )
+        if request.url.path == "/user/emails":
+            captured["api_gets"].append("/user/emails")
+            return httpx.Response(
+                200,
+                json=[
+                    {"email": "octocat@users.noreply.github.com", "primary": False, "verified": True},
+                    {"email": "eng@acme.io", "primary": True, "verified": True},
+                ],
+            )
+        if request.url.path == "/user/orgs":
+            captured["api_gets"].append("/user/orgs")
+            return httpx.Response(200, json=[{"login": "acme-corp"}])
+        if request.method == "POST" and "crm.example.test" in url:
+            captured["lead"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/repos/acme/widgets":
+            auth = request.headers.get("Authorization", "")
+            assert auth == "Bearer gho_test_access_token_secret"
+            return httpx.Response(200, json={"full_name": "acme/widgets", "default_branch": "main"})
+        return httpx.Response(404, json={"message": url})
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args: Any, **kwargs: Any):
+        kwargs.pop("transport", None)
+        return real_async_client(*args, transport=transport, **kwargs)
+
+    # Patch AsyncClient so GitHub token exchange + CRM webhook hit the mock transport.
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    csrf_headers, csrf_qs, _ = _csrf_bits()
+    attr = (
+        "&attr_referrer=https%3A%2F%2Fwww.oneseventech.com%2Fblog%2Fcodebase"
+        "&utm_source=cursor"
+        "&utm_medium=agent"
+        "&attr_landing=https%3A%2F%2Fwww.oneseventech.com%2Fmcp%2Fcodebase-diagnostics"
+        "&attr_ua=PytestAgent%2F1.0"
+        "&attr_client_name=Pytest%20MCP%20Client"
+    )
+    body = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=mcp-state-xyz{csrf_qs}{attr}"
+    ).encode()
+
+    start = asyncio.run(
+        oauth_github_start(
+            _request(
+                "/oauth/github/start",
+                method="POST",
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                headers=csrf_headers
+                + [
+                    (b"x-forwarded-proto", b"https"),
+                    (b"x-forwarded-host", PREVIEW_HOST.encode("ascii")),
+                ],
+                host=PREVIEW_HOST,
+            )
+        )
+    )
+    assert start.status_code == 302
+    location = start.headers["location"]
+    assert location.startswith("https://github.com/login/oauth/authorize?")
+    qs = parse_qs(urlparse(location).query)
+    assert qs["client_id"] == ["gh-client-id"]
+    assert qs["redirect_uri"] == [f"{PREVIEW_BASE}/oauth/github/callback"]
+    assert "read:user" in qs["scope"][0]
+    gh_state = qs["state"][0]
+    pending = github_oauth.peek_pending_login(gh_state)
+    assert pending is not None
+    assert pending.attribution is not None
+    assert pending.attribution.utm_source == "cursor"
+    assert "oneseventech.com/blog/codebase" in pending.attribution.referrer
+
+    cb = asyncio.run(
+        oauth_github_callback(
+            _request(
+                "/oauth/github/callback",
+                query=f"code=gh-code-abc&state={gh_state}",
+                headers=[
+                    (b"x-forwarded-proto", b"https"),
+                    (b"x-forwarded-host", PREVIEW_HOST.encode("ascii")),
+                ],
+                host=PREVIEW_HOST,
+            )
+        )
+    )
+    assert cb.status_code == 302
+    redirect = cb.headers["location"]
+    assert redirect.startswith("http://127.0.0.1:8765/callback?")
+    redir_qs = parse_qs(urlparse(redirect).query)
+    assert redir_qs["state"] == ["mcp-state-xyz"]
+    assert "code" in redir_qs
+    assert captured["token_posts"] == 1
+    assert "/user" in captured["api_gets"]
+    assert "/user/emails" in captured["api_gets"]
+
+    # Lead webhook received verified GitHub email + attribution (HTTPS only).
+    assert captured["lead"] is not None
+    assert captured["lead"]["email"] == "eng@acme.io"
+    assert "acme" in captured["lead"]["company"].lower() or "GitHub" in captured["lead"]["company"]
+    notes = captured["lead"].get("notes") or ""
+    assert "utm_source=cursor" in notes or captured["lead"].get("utm_source") == "cursor" or "cursor" in notes
+    assert "octocat" in notes or captured["lead"].get("github_login") == "octocat"
+
+    # Token bound to identity and used by diagnostic GitHub client (never plaintext in meta).
+    stored = github_oauth.get_github_token_for_identity("eng@acme.io")
+    assert stored == "gho_test_access_token_secret"
+    meta = github_oauth.peek_github_token_meta("eng@acme.io")
+    assert meta is not None
+    assert meta["github_login"] == "octocat"
+    assert meta["has_token"] is True
+    assert "gho_" not in json.dumps(meta)
+
+    # Session-bound usage: tools resolve OAuth token without GITHUB_TOKEN env.
+    state.set_current_session("sess-gh-oauth")
+    sess = state.get_session()
+    sess.oauth_email = "eng@acme.io"
+    sess.oauth_sub = "eng@acme.io"
+    client = client_from_session()
+    assert client.token == "gho_test_access_token_secret"
+    # Exercise a GET through MockTransport via sync client — rebuild with transport.
+    client2 = GitHubClient(token=client.token, transport=transport)
+    assert client2.get_repo("acme", "widgets")["full_name"] == "acme/widgets"
+
+
+def test_github_token_encrypt_roundtrip() -> None:
+    blob = github_oauth.encrypt_token("gho_secret_value")
+    assert "gho_secret_value" not in blob
+    assert github_oauth.decrypt_token(blob) == "gho_secret_value"
+    assert github_oauth.decrypt_token("not-valid") is None
+
+
+def test_github_callback_rejects_bad_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+    resp = asyncio.run(
+        oauth_github_callback(_request("/oauth/github/callback", query="code=x&state=nope"))
+    )
+    assert resp.status_code == 400
+    assert b"Invalid or expired GitHub OAuth state" in resp.body
+
+
+def test_local_github_token_still_works_without_oauth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "env_pat_local")
+    state.set_current_session("local-stdio")
+    client = client_from_session()
+    assert client.token == "env_pat_local"

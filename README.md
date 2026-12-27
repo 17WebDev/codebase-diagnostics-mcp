@@ -1,2 +1,75 @@
-# codebase-diagnostics-mcp
-Read-only Codebase Diagnostics MCP server by OneSeven Tech (7 engineering audit &amp; due diligence modules)
+# Codebase Diagnostics MCP
+
+Read-only **Codebase Diagnostics MCP** by [OneSeven Tech](https://oneseventech.com). Seven engineering audit modules analyze a GitHub repository via the GitHub REST API — never writing to, modifying, or creating anything in user repositories.
+
+## Modules
+
+| Tool | Purpose |
+|---|---|
+| `audit_codebase_health` | Structure, legacy/stale hotspots, file bloat, inherited-code risk |
+| `assess_technical_debt` | Debt score, complexity/churn, TODO density, maintenance drag |
+| `run_tech_due_diligence` | Plug-In Readiness & Inheritance Liability (license, own-IP vs wrapper/AI signals) |
+| `assess_refactor_vs_rebuild` | Keep-vs-Rewrite rubric + 90-day stabilization estimate |
+| `assess_qa_testing_maturity` | Test frameworks/ratio, CI, brittle/flaky signals, untested paths |
+| `measure_dora_velocity` | PR cycle time, review cadence, deploy frequency, bus factor |
+| `inventory_tech_stack` | Languages, frameworks, DBs, cloud/infra, key dependencies |
+| `run_full_codebase_audit` | Runs all seven modules and aggregates findings |
+| `generate_executive_report` | Shareable Markdown/HTML executive report |
+
+## Run modes
+
+1. **Hosted bridge (default CLI / `uvx`)** — stdio ↔ hosted Streamable HTTP with OAuth 2.1 lead capture  
+2. **Local stdio** — `--local` or `CODEBASE_DIAGNOSTICS_LOCAL=1`  
+3. **Hosted HTTP server** — `MCP_TRANSPORT=streamable-http` / Docker / Render (`MCP_REMOTE_MODE=1`, OAuth required by default)
+
+```bash
+# Local offline stdio
+GITHUB_TOKEN=ghp_xxx codebase-diagnostics-mcp --local
+
+# Hosted Streamable HTTP (Render)
+MCP_TRANSPORT=streamable-http MCP_REMOTE_MODE=1 codebase-diagnostics-mcp --host 0.0.0.0 --port ${PORT:-8000}
+```
+
+## Hosted endpoints
+
+- `GET /health` → `{"status":"ok"}`
+- `POST /mcp` — Streamable HTTP MCP (Bearer OAuth by default in remote mode)
+- `POST /api/keys` — email-for-key lead capture
+- `GET /.well-known/oauth-authorization-server`
+- `GET /.well-known/oauth-protected-resource`
+- `POST /oauth/register` — dynamic client registration
+- `GET|POST /oauth/authorize` — Email + Company + PKCE S256
+- `POST /oauth/token`
+
+## Lead capture & attribution
+
+Both email-for-key and OAuth flows capture Referer, UTM params, landing page, User-Agent, and OAuth client metadata. JSON is POSTed to `ONESEVEN_LEAD_WEBHOOK_URL` **only when the URL starts with `https://`**, with:
+
+- `source`: `"Codebase Diagnostics MCP"`
+- `page`: Source Page
+- `notes`: structured `Attribution: …` summary
+
+Personal / disposable emails skip CRM/Instantly. Hardening includes CSRF, honeypot, rate limits, 8 KB body caps, security headers, and LRU-bounded in-memory stores.
+
+## Auth for diagnostics
+
+Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`. Tools accept `owner`, `repo`, and optional `ref`.
+
+## Development
+
+```bash
+python -m pip install -e '.[dev]'
+pytest
+```
+
+## Docker
+
+```bash
+docker build -t codebase-diagnostics-mcp .
+docker run --rm -p 8000:8000 -e PORT=8000 codebase-diagnostics-mcp
+curl -s localhost:8000/health
+```
+
+## License
+
+Proprietary — OneSeven Tech. Not published to PyPI from this PR.

@@ -1,0 +1,47 @@
+"""Full audit orchestration and executive report tests."""
+
+from __future__ import annotations
+
+from codebase_diagnostics_mcp import state
+from codebase_diagnostics_mcp.tools.full_audit import run_full_codebase_audit
+from codebase_diagnostics_mcp.tools.report import build_report, generate_executive_report, to_html, to_markdown
+
+
+def test_run_full_codebase_audit(mock_github):
+    result = run_full_codebase_audit("acme", "widgets")
+    assert result["tool"] == "run_full_codebase_audit"
+    summary = result["summary"]
+    assert summary["ok"] is True
+    assert len(summary["modules_run"]) == 7
+    assert summary["findings_total"] >= 1
+    assert "modules" in result
+    assert set(result["modules"]) == set(summary["modules_run"])
+    # Individual module results persisted
+    assert "audit_codebase_health" in state.RESULTS
+    assert "inventory_tech_stack" in state.RESULTS
+
+
+def test_generate_executive_report_markdown_and_html(mock_github):
+    run_full_codebase_audit("acme", "widgets")
+    result = generate_executive_report(format="markdown")
+    summary = result["summary"]
+    assert summary["ok"] is True
+    assert "Codebase Diagnostics Executive Report" in summary["markdown"]
+    assert "<html" in summary["html"].lower()
+    assert summary["findings_count"] >= 1
+    assert summary["content"] == summary["markdown"]
+
+    html_result = generate_executive_report(format="html")
+    assert html_result["summary"]["content"] == html_result["summary"]["html"]
+
+
+def test_build_report_helpers(mock_github):
+    run_full_codebase_audit("acme", "widgets")
+    rep = build_report()
+    assert rep["generator"].startswith("OneSeven Tech")
+    assert rep["repository"] == "acme/widgets"
+    md = to_markdown(rep)
+    html = to_html(rep)
+    assert "Severity Overview" in md
+    assert "Executive Report" in html
+    assert "Review Your Findings" in md
