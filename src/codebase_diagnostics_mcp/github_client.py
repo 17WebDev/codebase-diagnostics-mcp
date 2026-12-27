@@ -100,9 +100,23 @@ def parse_owner_repo(value: str) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
-def resolve_token(token: str | None = None) -> str | None:
+def resolve_token(token: str | None = None, *, identity: str | None = None) -> str | None:
+    """Resolve a GitHub token without logging or returning secrets to callers beyond use.
+
+    Preference: explicit ``token`` → session-bound GitHub OAuth token for
+    ``identity`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env (local CLI).
+    """
     if token and str(token).strip():
         return str(token).strip()
+    if identity:
+        try:
+            from .github_oauth import get_github_token_for_identity
+
+            oauth_token = get_github_token_for_identity(identity)
+            if oauth_token:
+                return oauth_token
+        except Exception:
+            pass
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         raw = os.environ.get(name, "").strip()
         if raw:
@@ -295,13 +309,19 @@ class GitHubClient:
 
 
 def client_from_session(token: str | None = None) -> GitHubClient:
-    """Build a client using explicit token, session connection, or env."""
+    """Build a client using explicit token, session OAuth identity, connection, or env."""
     from . import state
 
     sess = state.get_session()
+    identity = sess.oauth_email or sess.oauth_sub
     conn = sess.connection
     if token:
         return GitHubClient(token)
+    # Prefer session-bound GitHub OAuth token for hosted MCP users.
+    if identity:
+        resolved = resolve_token(None, identity=identity)
+        if resolved:
+            return GitHubClient(resolved)
     if isinstance(conn, dict) and conn.get("token"):
         return GitHubClient(str(conn["token"]))
     if isinstance(conn, GitHubClient):

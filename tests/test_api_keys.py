@@ -160,7 +160,7 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     body = resp.json()
     assert body["ok"] is True
     assert body["key"].startswith("ost_")
-    assert body["mcp_url"].startswith("https://mcp.oneseventech.com/mcp?key=ost_")
+    assert body["mcp_url"].startswith("https://codebase-diagnostics-mcp.onrender.com/mcp?key=ost_")
     assert body["key"] in body["mcp_url"]
     assert "Settings -> Connectors" in body["claude_instructions"]
     assert body["key"] in body["claude_instructions"]

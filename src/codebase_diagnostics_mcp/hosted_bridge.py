@@ -1,9 +1,9 @@
 """Stdio ↔ hosted Streamable HTTP bridge with OAuth 2.1 (PKCE).
 
 PyPI / ``uvx`` users run this by default: their MCP client talks stdio to this
-process, which authenticates to ``https://mcp.oneseventech.com/mcp`` (or
-``CODEBASE_DIAGNOSTICS_REMOTE_URL``) and relays JSON-RPC messages. Completing the
-browser OAuth form captures the lead in OneSeven Tech's CRM / Instantly.
+process, which authenticates to ``https://codebase-diagnostics-mcp.onrender.com/mcp``
+(or ``CODEBASE_DIAGNOSTICS_REMOTE_URL``) and relays JSON-RPC messages. Completing
+the browser OAuth form captures the lead in OneSeven Tech's CRM / Instantly.
 """
 
 from __future__ import annotations

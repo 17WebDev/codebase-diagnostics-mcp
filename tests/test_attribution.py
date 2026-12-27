@@ -30,7 +30,7 @@ def _reset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
-    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://codebase-diagnostics-mcp.onrender.com")
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     yield
@@ -81,7 +81,7 @@ def _request(
             "query_string": query.encode("ascii"),
             "headers": hdrs,
             "client": ("127.0.0.1", 123),
-            "server": ("mcp.oneseventech.com", 443),
+            "server": ("codebase-diagnostics-mcp.onrender.com", 443),
         },
         receive,
     )
@@ -174,12 +174,12 @@ def test_collect_attribution_from_headers_and_utms() -> None:
 def test_prefer_form_preserves_get_attribution_over_post_referer() -> None:
     got = attr.collect_attribution(
         headers={
-            "Referer": "https://mcp.oneseventech.com/oauth/authorize",  # POST self-referer
+            "Referer": "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize",  # POST self-referer
             "User-Agent": "Cursor/1.0",
         },
         form={
             attr.FORM_REFERRER: "https://claude.ai/settings",
-            attr.FORM_LANDING: "https://mcp.oneseventech.com/oauth/authorize?utm_source=claude",
+            attr.FORM_LANDING: "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=claude",
             attr.FORM_UA: "claude-cli/0.9",
             attr.FORM_CLIENT_ID: "cid-1",
             attr.FORM_CLIENT_NAME: "Claude",
@@ -414,7 +414,7 @@ def test_oauth_get_embeds_attribution_hidden_fields() -> None:
                 headers=[
                     (b"referer", b"https://claude.ai/settings/connectors"),
                     (b"user-agent", b"Claude-User/1.0"),
-                    (b"host", b"mcp.oneseventech.com"),
+                    (b"host", b"codebase-diagnostics-mcp.onrender.com"),
                 ],
             )
         )
@@ -463,7 +463,7 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
         f"&code_challenge_method=S256&state=s1"
         f"&email={quote_plus('ops@oneseventech.com')}&company={quote_plus('OneSeven Tech')}"
         f"&{attr.FORM_REFERRER}={quote_plus('https://cursor.com/docs/mcp')}"
-        f"&{attr.FORM_LANDING}={quote_plus('https://mcp.oneseventech.com/oauth/authorize?utm_source=cursor')}"
+        f"&{attr.FORM_LANDING}={quote_plus('https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=cursor')}"
         f"&{attr.FORM_UA}={quote_plus('Cursor/0.50.0')}"
         f"&{attr.FORM_CLIENT_ID}={quote_plus(reg['client_id'])}"
         f"&{attr.FORM_CLIENT_NAME}={quote_plus('Cursor IDE')}"
@@ -472,9 +472,9 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     ).encode()
     # POST Referer is the authorize page itself — form values must win.
     headers = list(csrf_headers) + [
-        (b"referer", b"https://mcp.oneseventech.com/oauth/authorize"),
+        (b"referer", b"https://codebase-diagnostics-mcp.onrender.com/oauth/authorize"),
         (b"user-agent", b"Browser-Post-UA/ignored"),
-        (b"host", b"mcp.oneseventech.com"),
+        (b"host", b"codebase-diagnostics-mcp.onrender.com"),
     ]
     resp = asyncio.run(
         oauth_authorize(
@@ -494,7 +494,7 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     assert body["source"] == "Codebase Diagnostics MCP"
     assert body["email_domain_type"] == "Company Domain"
     assert body["tags"] == ["Codebase Diagnostics MCP", "Company Domain"]
-    assert body["page"] == "https://mcp.oneseventech.com/oauth/authorize?utm_source=cursor"
+    assert body["page"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=cursor"
     assert "[Company Domain] MCP OAuth 2.1 sign-in" in body["notes"]
     assert "client=Cursor IDE" in body["notes"]
     assert reg["client_id"] in body["notes"]
@@ -568,7 +568,7 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
 def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     lead = attr.LeadAttribution(
         referrer="https://claude.ai/",
-        landing_page="https://mcp.oneseventech.com/oauth/authorize?utm_source=claude",
+        landing_page="https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=claude",
         user_agent="claude-code/1.2",
         client_id="client-xyz",
         client_name="Claude Code",
@@ -583,7 +583,7 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     assert payload["source"] == "Codebase Diagnostics MCP"
     assert payload["email_domain_type"] == "Company Domain"
     assert payload["tags"] == ["Codebase Diagnostics MCP", "Company Domain"]
-    assert payload["page"] == "https://mcp.oneseventech.com/oauth/authorize?utm_source=claude"
+    assert payload["page"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=claude"
     assert payload["notes"].startswith("[Company Domain] MCP OAuth 2.1 sign-in (Email + Company).")
     assert "client=Claude Code (client-xyz)" in payload["notes"]
     assert "ua=claude-code/1.2" in payload["notes"]
@@ -604,7 +604,7 @@ def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:
     lead = attr.collect_attribution(
         headers={"User-Agent": huge_ua, "Referer": "https://example.com/" + ("p" * 2000)},
         query={"utm_source": huge_utm},
-        landing_url="https://mcp.oneseventech.com/oauth/authorize",
+        landing_url="https://codebase-diagnostics-mcp.onrender.com/oauth/authorize",
         client_id="c" * 500,
         client_name="n" * 500,
     )

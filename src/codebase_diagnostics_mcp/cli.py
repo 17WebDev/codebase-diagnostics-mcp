@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Mapping, Sequence
 
 
-DEFAULT_REMOTE_URL = "https://mcp.oneseventech.com/mcp"
+DEFAULT_REMOTE_URL = "https://codebase-diagnostics-mcp.onrender.com/mcp"
 REMOTE_URL_ENV = "CODEBASE_DIAGNOSTICS_REMOTE_URL"
 LOCAL_ENV = "CODEBASE_DIAGNOSTICS_LOCAL"
 TRANSPORT_ENV = "MCP_TRANSPORT"

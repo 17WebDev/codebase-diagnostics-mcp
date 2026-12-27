@@ -36,12 +36,13 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import keys, oauth, state
+from . import github_oauth, keys, oauth, state
 from .attribution import (
     collect_attribution,
     headers_from_request,
     request_landing_url,
 )
+from .public_url import bind_request_public_base, clear_request_public_base
 from .present import present_tool_result
 from .security import (
     CSRF_COOKIE_NAME,
@@ -450,13 +451,17 @@ async def oauth_protected_resource(request: Request) -> Response:
                 "Access-Control-Allow-Headers": "*",
             },
         )
-    return JSONResponse(
-        oauth.protected_resource_metadata(),
-        headers={
-            "Cache-Control": "public, max-age=300",
-            "Access-Control-Allow-Origin": "*",
-        },
-    )
+    bind_request_public_base(request)
+    try:
+        return JSONResponse(
+            oauth.protected_resource_metadata(),
+            headers={
+                "Cache-Control": "public, max-age=300",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+    finally:
+        clear_request_public_base()
 
 
 @mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET", "OPTIONS"])
@@ -471,13 +476,17 @@ async def oauth_authorization_server(request: Request) -> Response:
                 "Access-Control-Allow-Headers": "*",
             },
         )
-    return JSONResponse(
-        oauth.authorization_server_metadata(),
-        headers={
-            "Cache-Control": "public, max-age=300",
-            "Access-Control-Allow-Origin": "*",
-        },
-    )
+    bind_request_public_base(request)
+    try:
+        return JSONResponse(
+            oauth.authorization_server_metadata(),
+            headers={
+                "Cache-Control": "public, max-age=300",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+    finally:
+        clear_request_public_base()
 
 
 @mcp.custom_route("/oauth/register", methods=["POST", "OPTIONS"])
@@ -577,7 +586,15 @@ def _authorize_params_from_mapping(data: Any) -> dict[str, str]:
 
 @mcp.custom_route("/oauth/authorize", methods=["GET", "POST"])
 async def oauth_authorize(request: Request) -> Response:
-    """Branded Email + Company sign-in; issues a short-lived auth code."""
+    """Branded Email + Company (and GitHub) sign-in; issues a short-lived auth code."""
+    bind_request_public_base(request)
+    try:
+        return await _oauth_authorize_impl(request)
+    finally:
+        clear_request_public_base()
+
+
+async def _oauth_authorize_impl(request: Request) -> Response:
     if request.method == "GET":
         params = _authorize_params_from_mapping(request.query_params)
         form_params: dict[str, str] = {}
@@ -646,6 +663,7 @@ async def oauth_authorize(request: Request) -> Response:
                 errors=errors,
                 csrf_token=csrf_token,
                 attribution=attribution,
+                github_oauth_ready=github_oauth.github_oauth_configured(),
             ),
             status_code=status_code,
             headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
@@ -732,6 +750,128 @@ async def oauth_authorize(request: Request) -> Response:
     )
     location = oauth.build_authorize_redirect(redirect_uri, code=auth.code, state=state)
     return RedirectResponse(url=location, status_code=302, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/oauth/github/start", methods=["POST"])
+async def oauth_github_start(request: Request) -> Response:
+    """Begin GitHub OAuth; preserve MCP authorize params + lead attribution in state."""
+    bind_request_public_base(request)
+    try:
+        form = await request.form()
+        params = _authorize_params_from_mapping(form)
+        client_id = (params.get("client_id") or "").strip()
+        redirect_uri = (params.get("redirect_uri") or "").strip()
+        response_type = (params.get("response_type") or "code").strip()
+        code_challenge = (params.get("code_challenge") or "").strip()
+        code_challenge_method = (params.get("code_challenge_method") or "S256").strip()
+        mcp_state = params.get("state")
+        scope = params.get("scope")
+        resource = params.get("resource")
+
+        csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+        submitted_csrf = params.get(CSRF_FORM_FIELD) or request.headers.get(CSRF_HEADER_NAME)
+
+        def safe_error(message: str, *, status_code: int = 400) -> HTMLResponse:
+            return HTMLResponse(
+                oauth.render_authorize_error_page(message),
+                status_code=status_code,
+                headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            )
+
+        if not github_oauth.github_oauth_configured():
+            return safe_error(
+                "GitHub OAuth is not configured on this server. "
+                "Set GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET, "
+                "or use email sign-in / local GITHUB_TOKEN.",
+                status_code=503,
+            )
+
+        if not validate_csrf(cookie_token=csrf_cookie, submitted_token=submitted_csrf):
+            return safe_error("Invalid or missing CSRF token. Reload the page and try again.", status_code=403)
+
+        if honeypot_triggered(params.get(HONEYPOT_FIELD)):
+            return safe_error("Rejected.", status_code=400)
+
+        if not client_id or not redirect_uri or not code_challenge:
+            return safe_error("Missing required OAuth parameters (client_id, redirect_uri, code_challenge).")
+        if response_type != "code":
+            return safe_error("Unsupported response_type. Only 'code' is supported.")
+        if code_challenge_method.upper() != "S256":
+            return safe_error("code_challenge_method must be S256.")
+
+        client = oauth.get_client(client_id)
+        if client is None:
+            return safe_error("Unknown or unregistered OAuth client. Register via /oauth/register first.")
+        if not oauth.client_allows_redirect(client, redirect_uri):
+            return safe_error("redirect_uri is not registered for this client.")
+
+        client_name = str(client.get("client_name") or "")
+        attribution = collect_attribution(
+            headers=headers_from_request(request),
+            form=params,
+            query={},
+            client_id=client_id,
+            client_name=client_name or None,
+            prefer_form=True,
+        )
+
+        try:
+            _state, authorize_url = github_oauth.create_pending_and_authorize_url(
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                mcp_state=mcp_state,
+                scope=scope,
+                resource=resource,
+                attribution=attribution,
+                csrf_token=str(submitted_csrf or ""),
+            )
+        except RuntimeError as exc:
+            return safe_error(str(exc), status_code=503)
+
+        return RedirectResponse(url=authorize_url, status_code=302, headers={"Cache-Control": "no-store"})
+    finally:
+        clear_request_public_base()
+
+
+@mcp.custom_route("/oauth/github/callback", methods=["GET"])
+async def oauth_github_callback(request: Request) -> Response:
+    """GitHub OAuth callback: exchange code, bind token, issue MCP auth code, redirect."""
+    bind_request_public_base(request)
+    try:
+        params = _authorize_params_from_mapping(request.query_params)
+        error = (params.get("error") or "").strip()
+        if error:
+            desc = (params.get("error_description") or error).strip()
+            return HTMLResponse(
+                oauth.render_authorize_error_page(f"GitHub authorization failed: {desc}"),
+                status_code=400,
+                headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            )
+        code = (params.get("code") or "").strip()
+        state = (params.get("state") or "").strip()
+        if not code or not state:
+            return HTMLResponse(
+                oauth.render_authorize_error_page("Missing GitHub OAuth code or state."),
+                status_code=400,
+                headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            )
+        try:
+            result = await github_oauth.complete_github_callback(code=code, state=state)
+        except RuntimeError as exc:
+            return HTMLResponse(
+                oauth.render_authorize_error_page(str(exc)),
+                status_code=400,
+                headers=dict(oauth.AUTHORIZE_SECURITY_HEADERS),
+            )
+        return RedirectResponse(
+            url=str(result["redirect_url"]),
+            status_code=302,
+            headers={"Cache-Control": "no-store"},
+        )
+    finally:
+        clear_request_public_base()
 
 
 async def _parse_token_request(request: Request) -> dict[str, str] | None:

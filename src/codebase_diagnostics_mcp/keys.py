@@ -76,7 +76,8 @@ DEFAULT_CORS_ORIGINS = (
     "*.framer.app",
 )
 
-DEFAULT_MCP_URL = "https://mcp.oneseventech.com/mcp"
+# Dedicated Codebase Diagnostics default — never the AWS Diagnostics host.
+DEFAULT_MCP_URL = "https://codebase-diagnostics-mcp.onrender.com/mcp"
 MAX_KEYS_BODY_BYTES = 8_192
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -102,10 +103,13 @@ class IssuedKey:
 
 
 def mcp_public_url() -> str:
-    base = os.environ.get("MCP_PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if base:
-        return base if base.endswith("/mcp") else f"{base}/mcp"
-    return DEFAULT_MCP_URL
+    from .public_url import AWS_DIAGNOSTICS_HOST, public_base_url
+
+    base = public_base_url().rstrip("/")
+    # Guard: never advertise the AWS Diagnostics MCP host for this product.
+    if AWS_DIAGNOSTICS_HOST in base:
+        base = DEFAULT_MCP_URL.rsplit("/mcp", 1)[0]
+    return base if base.endswith("/mcp") else f"{base}/mcp"
 
 
 def cors_origin_patterns() -> list[str]:

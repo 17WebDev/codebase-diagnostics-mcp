@@ -38,6 +38,10 @@ from .attribution import (
     attribution_source_page,
     merge_notes,
 )
+from .public_url import (
+    DEFAULT_PUBLIC_BASE_URL,
+    public_base_url as _resolve_public_base_url,
+)
 from .security import (
     DEFAULT_MAX_AUTH_CODES,
     DEFAULT_MAX_CLIENTS,
@@ -71,7 +75,7 @@ def html_escape(value: str | None) -> str:
     """Escape for HTML text and attribute contexts (always quote-escapes)."""
     return html.escape("" if value is None else str(value), quote=True)
 
-DEFAULT_PUBLIC_BASE_URL = "https://mcp.oneseventech.com"
+
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 INSTANTLY_LEADS_URL = "https://api.instantly.ai/api/v2/leads"
 INSTANTLY_REQUEST_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
@@ -152,7 +156,8 @@ def require_oauth() -> bool:
 
 
 def public_base_url() -> str:
-    return (os.environ.get("MCP_PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE_URL).rstrip("/")
+    """Public origin for OAuth metadata (never the AWS Diagnostics host)."""
+    return _resolve_public_base_url()
 
 
 def resource_url() -> str:
@@ -949,8 +954,9 @@ def render_authorize_page(
     errors: list[str] | None = None,
     csrf_token: str = "",
     attribution: LeadAttribution | None = None,
+    github_oauth_ready: bool | None = None,
 ) -> str:
-    """OneSeven Tech branded dark-mode Email + Company sign-in screen."""
+    """OneSeven Tech branded dark-mode Email + Company (and GitHub) sign-in screen."""
     err_html = ""
     if errors:
         items = "".join(f"<li>{html_escape(e)}</li>" for e in errors)
@@ -972,6 +978,44 @@ def render_authorize_page(
 
     attr_fields = attribution_form_fields(attribution) if attribution else {}
     attribution_html = "".join(hidden(name, value) for name, value in attr_fields.items())
+
+    oauth_hidden = "\n      ".join(
+        [
+            hidden("client_id", client_id),
+            hidden("redirect_uri", redirect_uri),
+            hidden("response_type", response_type),
+            hidden("code_challenge", code_challenge),
+            hidden("code_challenge_method", code_challenge_method),
+            hidden("state", state),
+            hidden("scope", scope),
+            hidden("resource", resource),
+            hidden(CSRF_FORM_FIELD, csrf_token or None),
+            attribution_html,
+            honeypot_html,
+        ]
+    )
+
+    if github_oauth_ready is None:
+        try:
+            from .github_oauth import github_oauth_configured
+
+            github_oauth_ready = github_oauth_configured()
+        except Exception:
+            github_oauth_ready = False
+
+    if github_oauth_ready:
+        github_block = f"""
+    <form method="post" action="/oauth/github/start" class="github-form">
+      {oauth_hidden}
+      <button type="submit" class="github-btn" id="continue-with-github">Continue with GitHub</button>
+    </form>
+    <p class="github-status ready">Uses read-only GitHub access so hosted diagnostics can scan repos without a pasted token.</p>
+    <div class="divider"><span>or continue with email</span></div>"""
+    else:
+        github_block = """
+    <button type="button" class="github-btn disabled" id="continue-with-github" disabled aria-disabled="true">Continue with GitHub</button>
+    <p class="github-status unavailable" role="status">GitHub OAuth is not configured on this server (missing GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use email sign-in below, or run locally with <code>GITHUB_TOKEN</code>.</p>
+    <div class="divider"><span>or continue with email</span></div>"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1056,7 +1100,7 @@ def render_authorize_page(
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(108,128,252,0.25);
     }}
-    button {{
+    button, .github-btn {{
       width: 100%;
       border: 0;
       border-radius: 999px;
@@ -1068,7 +1112,45 @@ def render_authorize_page(
       cursor: pointer;
       margin-top: 4px;
     }}
-    button:hover {{ filter: brightness(1.06); }}
+    button:hover:not(:disabled):not(.disabled) {{ filter: brightness(1.06); }}
+    .github-btn {{
+      background: #24292f;
+      border: 1px solid #3d444d;
+      margin-top: 0;
+    }}
+    .github-btn.disabled, .github-btn:disabled {{
+      opacity: 0.55;
+      cursor: not-allowed;
+    }}
+    .github-status {{
+      margin: 10px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+    }}
+    .github-status.unavailable {{ color: #fecaca; }}
+    .github-status code {{
+      font-size: 11px;
+      background: rgba(255,255,255,0.06);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }}
+    .divider {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 22px 0 18px;
+      color: var(--muted);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }}
+    .divider::before, .divider::after {{
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--line);
+    }}
     .errors {{
       list-style: none;
       margin: 0 0 16px;
@@ -1094,20 +1176,11 @@ def render_authorize_page(
   <main class="card">
     <div class="brand">OneSeven Tech</div>
     <h1>Connect Codebase Diagnostics MCP</h1>
-    <p class="sub">Sign in with your email and company name to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    <p class="sub">Sign in with GitHub (read-only) or your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
     {err_html}
+    {github_block}
     <form method="post" action="/oauth/authorize" autocomplete="on">
-      {hidden("client_id", client_id)}
-      {hidden("redirect_uri", redirect_uri)}
-      {hidden("response_type", response_type)}
-      {hidden("code_challenge", code_challenge)}
-      {hidden("code_challenge_method", code_challenge_method)}
-      {hidden("state", state)}
-      {hidden("scope", scope)}
-      {hidden("resource", resource)}
-      {hidden(CSRF_FORM_FIELD, csrf_token or None)}
-      {attribution_html}
-      {honeypot_html}
+      {oauth_hidden}
       <label for="email">Work Email</label>
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />
       <label for="company">Company Name</label>

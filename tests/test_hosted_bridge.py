@@ -158,13 +158,13 @@ def test_build_oauth_provider_metadata():
         return "code", "state"
 
     provider = build_oauth_provider(
-        "https://mcp.oneseventech.com/mcp",
+        "https://codebase-diagnostics-mcp.onrender.com/mcp",
         redirect_uri="http://127.0.0.1:8765/callback",
         storage=store,
         redirect_handler=_redirect,
         callback_handler=_callback,
     )
-    assert provider.context.server_url == "https://mcp.oneseventech.com/mcp"
+    assert provider.context.server_url == "https://codebase-diagnostics-mcp.onrender.com/mcp"
     assert str(provider.context.client_metadata.redirect_uris[0]) == "http://127.0.0.1:8765/callback"
     assert provider.context.client_metadata.token_endpoint_auth_method == "none"
     assert provider.context.client_metadata.scope == "mcp"
@@ -200,7 +200,7 @@ def test_run_hosted_bridge_wires_stdio_and_http(tmp_path: Path):
 
         @asynccontextmanager
         async def fake_http(url: str, *, http_client: Any = None, terminate_on_close: bool = True):
-            assert url == "https://mcp.oneseventech.com/mcp"
+            assert url == "https://codebase-diagnostics-mcp.onrender.com/mcp"
             yield (http_recv, http_out_send, lambda: "sid")
 
         class FakeHttpClient:
@@ -216,7 +216,7 @@ def test_run_hosted_bridge_wires_stdio_and_http(tmp_path: Path):
 
         async def bridge() -> None:
             await run_hosted_bridge(
-                "https://mcp.oneseventech.com/mcp",
+                "https://codebase-diagnostics-mcp.onrender.com/mcp",
                 storage=store,
                 redirect_handler=AsyncMock(),
             )
@@ -264,7 +264,7 @@ def test_run_hosted_bridge_maps_httpx_errors(tmp_path: Path):
             with patch("codebase_diagnostics_mcp.hosted_bridge.build_oauth_provider", return_value=MagicMock()):
                 with pytest.raises(BridgeError, match="HTTP error"):
                     await run_hosted_bridge(
-                        "https://mcp.oneseventech.com/mcp",
+                        "https://codebase-diagnostics-mcp.onrender.com/mcp",
                         storage=store,
                         redirect_handler=AsyncMock(),
                     )

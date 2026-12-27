@@ -37,7 +37,7 @@ from codebase_diagnostics_mcp.server import (
 
 @pytest.fixture(autouse=True)
 def _hardening_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://codebase-diagnostics-mcp.onrender.com")
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
@@ -86,7 +86,7 @@ def _request(
             "query_string": query.encode("ascii"),
             "headers": hdrs,
             "client": (client, 123),
-            "server": ("mcp.oneseventech.com", 443),
+            "server": ("codebase-diagnostics-mcp.onrender.com", 443),
         },
         receive,
     )

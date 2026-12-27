@@ -26,7 +26,7 @@ from codebase_diagnostics_mcp.server import (
 
 @pytest.fixture(autouse=True)
 def _oauth_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://mcp.oneseventech.com")
+    monkeypatch.setenv("MCP_PUBLIC_BASE_URL", "https://codebase-diagnostics-mcp.onrender.com")
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
@@ -75,7 +75,7 @@ def _request(
             "query_string": query.encode("ascii"),
             "headers": hdrs,
             "client": ("127.0.0.1", 123),
-            "server": ("mcp.oneseventech.com", 443),
+            "server": ("codebase-diagnostics-mcp.onrender.com", 443),
         },
         receive,
     )
@@ -107,8 +107,8 @@ def test_protected_resource_metadata() -> None:
     resp = asyncio.run(oauth_protected_resource(_request("/.well-known/oauth-protected-resource")))
     assert resp.status_code == 200
     body = json.loads(resp.body.decode())
-    assert body["resource"] == "https://mcp.oneseventech.com/mcp"
-    assert body["authorization_servers"] == ["https://mcp.oneseventech.com"]
+    assert body["resource"] == "https://codebase-diagnostics-mcp.onrender.com/mcp"
+    assert body["authorization_servers"] == ["https://codebase-diagnostics-mcp.onrender.com"]
     assert "header" in body["bearer_methods_supported"]
 
 
@@ -116,10 +116,10 @@ def test_authorization_server_metadata() -> None:
     resp = asyncio.run(oauth_authorization_server(_request("/.well-known/oauth-authorization-server")))
     assert resp.status_code == 200
     body = json.loads(resp.body.decode())
-    assert body["issuer"] == "https://mcp.oneseventech.com"
-    assert body["authorization_endpoint"] == "https://mcp.oneseventech.com/oauth/authorize"
-    assert body["token_endpoint"] == "https://mcp.oneseventech.com/oauth/token"
-    assert body["registration_endpoint"] == "https://mcp.oneseventech.com/oauth/register"
+    assert body["issuer"] == "https://codebase-diagnostics-mcp.onrender.com"
+    assert body["authorization_endpoint"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize"
+    assert body["token_endpoint"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/token"
+    assert body["registration_endpoint"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/register"
     assert body["code_challenge_methods_supported"] == ["S256"]
     assert "authorization_code" in body["grant_types_supported"]
 
@@ -151,6 +151,7 @@ def test_authorize_get_renders_branded_form() -> None:
     assert "Company Name" in html
     assert "OneSeven Tech" in html
     assert "Connect MCP" in html
+    assert "Continue with GitHub" in html
     assert challenge in html
 
 
@@ -161,15 +162,16 @@ def test_authorize_page_has_no_free_copy() -> None:
         response_type="code",
         code_challenge="challenge",
         code_challenge_method="S256",
+        github_oauth_ready=False,
     )
-    # Heading and button must not use "Free" / "free" (sitewide copy rule).
+    # Heading and Connect MCP button must not use "Free" / "free" (sitewide copy rule).
     assert "<h1>Connect Codebase Diagnostics MCP</h1>" in html
     assert "Connect free" not in html
     assert "— Free" not in html
     heading = html.split("<h1>", 1)[1].split("</h1>", 1)[0]
-    button = html.split("<button", 1)[1].split("</button>", 1)[0]
     assert "free" not in heading.lower()
-    assert "free" not in button.lower()
+    connect_btn = [b for b in html.split("<button")[1:] if "Connect MCP" in b][0].split("</button>", 1)[0]
+    assert "free" not in connect_btn.lower()
 
 
 def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = "Acme") -> tuple[Any, list[dict]]:
@@ -474,7 +476,7 @@ def test_mcp_requires_bearer_when_require_oauth_true(monkeypatch: pytest.MonkeyP
         assert resp.status_code == 401
         www = resp.headers.get("www-authenticate", "")
         assert www.startswith("Bearer ")
-        assert 'resource_metadata="https://mcp.oneseventech.com/.well-known/oauth-protected-resource"' in www
+        assert 'resource_metadata="https://codebase-diagnostics-mcp.onrender.com/.well-known/oauth-protected-resource"' in www
         assert resp.json()["error"] == "invalid_token"
 
 
@@ -587,7 +589,7 @@ def test_authorize_requires_company(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_www_authenticate_header_format() -> None:
     assert oauth.www_authenticate_header() == (
-        'Bearer resource_metadata="https://mcp.oneseventech.com/.well-known/oauth-protected-resource"'
+        'Bearer resource_metadata="https://codebase-diagnostics-mcp.onrender.com/.well-known/oauth-protected-resource"'
     )
 
 

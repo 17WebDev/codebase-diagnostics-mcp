@@ -224,7 +224,7 @@ def test_run_hosted_bridge_maps_bridge_error_to_exit():
 
     with patch("anyio.run", side_effect=BridgeError("boom")):
         with pytest.raises(SystemExit) as ei:
-            server_mod._run_hosted_bridge("https://mcp.oneseventech.com/mcp")
+            server_mod._run_hosted_bridge("https://codebase-diagnostics-mcp.onrender.com/mcp")
     assert ei.value.code == 1
 
 
