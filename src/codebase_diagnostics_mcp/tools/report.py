@@ -1,0 +1,218 @@
+"""Shareable executive report across all diagnostic modules."""
+
+from __future__ import annotations
+
+import html
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any
+
+from .. import state
+from ..models import SEVERITY_ORDER, Finding
+from ._common import finish_result, safe_tool_error
+
+TOOL = "generate_executive_report"
+BOOK_URL = "https://www.oneseventech.com/call"
+GENERATOR = "OneSeven Tech Codebase Diagnostics MCP"
+
+MODULE_LABELS = {
+    "audit_codebase_health": "Codebase Audit & Legacy Review",
+    "assess_technical_debt": "Technical Debt Assessment",
+    "run_tech_due_diligence": "Tech Due Diligence",
+    "assess_refactor_vs_rebuild": "Refactor vs Rebuild",
+    "assess_qa_testing_maturity": "QA & Testing Maturity",
+    "measure_dora_velocity": "DORA / Engineering Velocity",
+    "inventory_tech_stack": "Tech Stack Inventory",
+    "run_full_codebase_audit": "Full Codebase Audit",
+}
+
+
+def _severity_counts(findings: list[Finding]) -> dict[str, int]:
+    c = Counter(f.severity.value for f in findings)
+    return {s.value: c.get(s.value, 0) for s in SEVERITY_ORDER}
+
+
+def build_report() -> dict[str, Any]:
+    findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
+    modules = {}
+    for name, result in state.RESULTS.items():
+        modules[name] = {
+            "summary": result.summary,
+            "findings_count": len(result.findings),
+            "errors": result.errors,
+        }
+    inv = dict(state.INVENTORY)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generator": GENERATOR,
+        "repository": inv.get("full_name") or f"{inv.get('owner', '')}/{inv.get('repo', '')}".strip("/"),
+        "ref": inv.get("ref") or inv.get("default_branch"),
+        "inventory": inv,
+        "tools_run": list(state.RESULTS.keys()),
+        "modules": modules,
+        "severity_counts": _severity_counts(findings),
+        "findings": [f.model_dump(mode="json") for f in findings],
+        "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(8)],
+        "errors": [e for r in state.RESULTS.values() for e in r.errors],
+        "cta": {
+            "text": "Review Your Findings with OneSeven Tech",
+            "url": BOOK_URL,
+        },
+    }
+
+
+def to_markdown(rep: dict[str, Any]) -> str:
+    lines = [
+        "# Codebase Diagnostics Executive Report",
+        "",
+        f"_Prepared with the {GENERATOR} (read-only GitHub scan)._",
+        "",
+        f"Generated: {rep.get('generated_at')}  ",
+        f"Repository: {rep.get('repository') or 'n/a'}  ",
+        f"Ref: {rep.get('ref') or 'n/a'}",
+        "",
+        "## Severity Overview",
+        "",
+    ]
+    counts = rep.get("severity_counts") or {}
+    for sev in ("critical", "high", "medium", "low", "info"):
+        lines.append(f"- **{sev}**: {counts.get(sev, 0)}")
+    lines.extend(["", "## Modules", ""])
+    for key, label in MODULE_LABELS.items():
+        mod = (rep.get("modules") or {}).get(key)
+        if not mod:
+            continue
+        summary = mod.get("summary") or {}
+        score_bits = []
+        for sk, sv in summary.items():
+            if sk.endswith("_score") or sk in {"decision", "health_score", "debt_score"}:
+                score_bits.append(f"{sk}={sv}")
+        lines.append(f"### {label}")
+        lines.append("")
+        lines.append(f"Findings: {mod.get('findings_count', 0)}")
+        if score_bits:
+            lines.append("Signals: " + ", ".join(score_bits[:8]))
+        lines.append("")
+    lines.extend(["## Top Findings", ""])
+    for f in (rep.get("findings") or [])[:40]:
+        lines.append(f"- **[{f.get('severity')}]** {f.get('title')} (`{f.get('category')}`)")
+        if f.get("resource"):
+            lines.append(f"  - Path: `{f.get('resource')}`")
+        if f.get("recommendation"):
+            lines.append(f"  - Next: {f.get('recommendation')}")
+    cta = rep.get("cta") or {}
+    lines.extend(
+        [
+            "",
+            "## Next Step",
+            "",
+            f"[{cta.get('text') or 'Review Your Findings'}]({cta.get('url') or BOOK_URL})",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def to_html(rep: dict[str, Any]) -> str:
+    def esc(v: Any) -> str:
+        return html.escape("" if v is None else str(v))
+
+    counts = rep.get("severity_counts") or {}
+    rows = []
+    for f in (rep.get("findings") or [])[:60]:
+        rows.append(
+            "<tr>"
+            f"<td>{esc(f.get('severity'))}</td>"
+            f"<td>{esc(f.get('title'))}</td>"
+            f"<td>{esc(f.get('category'))}</td>"
+            f"<td><code>{esc(f.get('resource') or '')}</code></td>"
+            "</tr>"
+        )
+    module_blocks = []
+    for key, label in MODULE_LABELS.items():
+        mod = (rep.get("modules") or {}).get(key)
+        if not mod:
+            continue
+        summary = mod.get("summary") or {}
+        chips = "".join(
+            f"<span class='chip'>{esc(k)}: {esc(v)}</span>"
+            for k, v in summary.items()
+            if str(k).endswith("_score") or k in {"decision", "primary_language"}
+        )
+        module_blocks.append(
+            f"<section class='mod'><h3>{esc(label)}</h3>"
+            f"<p>Findings: {esc(mod.get('findings_count', 0))}</p>"
+            f"<div class='chips'>{chips}</div></section>"
+        )
+    sev_html = "".join(
+        f"<div class='sev'><strong>{esc(s)}</strong><span>{esc(counts.get(s, 0))}</span></div>"
+        for s in ("critical", "high", "medium", "low", "info")
+    )
+    cta = rep.get("cta") or {}
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/>
+<title>Codebase Diagnostics Executive Report</title>
+<style>
+body{{font-family:Georgia,serif;margin:0;background:#f6f1e8;color:#1c1917}}
+header{{background:#111827;color:#f8fafc;padding:2.5rem 1.5rem}}
+main{{max-width:960px;margin:0 auto;padding:1.5rem}}
+.sev-grid{{display:grid;grid-template-columns:repeat(5,1fr);gap:.75rem;margin:1rem 0 2rem}}
+.sev{{background:#fff;border:1px solid #e7e5e4;padding:1rem;text-align:center}}
+.mod{{background:#fff;border:1px solid #e7e5e4;padding:1rem 1.25rem;margin:0 0 1rem}}
+.chip{{display:inline-block;background:#ecfccb;margin:.2rem;padding:.2rem .55rem;font-size:.85rem}}
+table{{width:100%;border-collapse:collapse;background:#fff}}
+th,td{{border-bottom:1px solid #e7e5e4;padding:.55rem;text-align:left;vertical-align:top;font-size:.92rem}}
+a.cta{{display:inline-block;margin-top:1.5rem;background:#166534;color:#fff;padding:.8rem 1.2rem;text-decoration:none}}
+</style></head><body>
+<header>
+  <p>OneSeven Tech</p>
+  <h1>Codebase Diagnostics Executive Report</h1>
+  <p>{esc(rep.get('repository'))} · {esc(rep.get('ref'))}</p>
+  <p>{esc(rep.get('generated_at'))}</p>
+</header>
+<main>
+  <h2>Severity Overview</h2>
+  <div class="sev-grid">{sev_html}</div>
+  <h2>Module Summaries</h2>
+  {''.join(module_blocks)}
+  <h2>Findings</h2>
+  <table><thead><tr><th>Severity</th><th>Title</th><th>Category</th><th>Path</th></tr></thead>
+  <tbody>{''.join(rows)}</tbody></table>
+  <a class="cta" href="{esc(cta.get('url') or BOOK_URL)}">{esc(cta.get('text') or 'Review Your Findings')}</a>
+</main></body></html>"""
+
+
+def generate_executive_report(
+    owner: str | None = None,
+    repo: str | None = None,
+    ref: str | None = None,
+    token: str | None = None,
+    format: str = "markdown",
+) -> dict:
+    """Generate a shareable executive report from session results (runs full audit if empty)."""
+    try:
+        if owner and repo and not state.RESULTS:
+            from .full_audit import run_full_codebase_audit
+
+            run_full_codebase_audit(owner=owner, repo=repo, ref=ref, token=token)
+
+        rep = build_report()
+        fmt = (format or "markdown").strip().lower()
+        markdown = to_markdown(rep)
+        html_doc = to_html(rep)
+        summary = {
+            "ok": True,
+            "format": fmt,
+            "repository": rep.get("repository"),
+            "ref": rep.get("ref"),
+            "severity_counts": rep.get("severity_counts"),
+            "tools_run": rep.get("tools_run"),
+            "findings_count": len(rep.get("findings") or []),
+            "report": rep,
+            "markdown": markdown,
+            "html": html_doc,
+            "content": html_doc if fmt == "html" else markdown,
+        }
+        return finish_result(TOOL, summary, [])
+    except Exception as exc:  # noqa: BLE001
+        return safe_tool_error(TOOL, exc)
