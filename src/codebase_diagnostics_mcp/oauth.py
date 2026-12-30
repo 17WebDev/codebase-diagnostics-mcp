@@ -634,6 +634,7 @@ def issue_access_token(
     sid: str | None = None,
     auth_method: str = "email",
     email_verified: bool = False,
+    include_sid: bool = True,
 ) -> tuple[str, AccessTokenClaims]:
     from .state import new_oauth_sid
 
@@ -646,9 +647,11 @@ def issue_access_token(
     )
     # Each token issuance gets a unique sid. Session binding uses sid only, so a
     # separate sign-in that types the same email cannot reuse another mcp-session-id.
-    sign_in_id = (sid or "").strip() or new_oauth_sid()
-    if not sign_in_id.startswith("sid:"):
-        sign_in_id = f"sid:{sign_in_id}"
+    sign_in_id = ""
+    if include_sid:
+        sign_in_id = (sid or "").strip() or new_oauth_sid()
+        if not sign_in_id.startswith("sid:"):
+            sign_in_id = f"sid:{sign_in_id}"
     claims = AccessTokenClaims(
         email=normalized,
         company=company.strip(),
@@ -669,15 +672,32 @@ def issue_access_token(
         "exp": claims.exp,
         "iat": claims.iat,
         "sub": claims.sub,
-        "sid": claims.sid,
         "auth_method": claims.auth_method,
         "email_verified": claims.email_verified,
         "iss": issuer_url(),
         "aud": resource_url(),
     }
+    if include_sid:
+        payload["sid"] = claims.sid
     body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = _b64url_encode(hmac.new(signing_secret(), body.encode("ascii"), hashlib.sha256).digest())
-    return f"{body}.{sig}", claims
+    token = f"{body}.{sig}"
+    # Mirror verify_access_token: legacy (no sid in payload) gets a synthesized sid.
+    if not include_sid:
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()[:32]
+        claims = AccessTokenClaims(
+            email=claims.email,
+            company=claims.company,
+            client_id=claims.client_id,
+            scope=claims.scope,
+            exp=claims.exp,
+            iat=claims.iat,
+            sub=claims.sub,
+            sid=f"sid:legacy:{digest}",
+            auth_method=claims.auth_method,
+            email_verified=claims.email_verified,
+        )
+    return token, claims
 
 
 def verify_access_token(token: str) -> AccessTokenClaims | None:
@@ -703,9 +723,14 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
         if not raw_sub:
             raw_sub = email if method == "github" else _default_email_subject(email)
         raw_sid = str(payload.get("sid") or "").strip()
-        # Tokens minted before sid existed cannot bind sessions (fail closed).
         if raw_sid and not raw_sid.startswith("sid:"):
             raw_sid = f"sid:{raw_sid}"
+        if not raw_sid:
+            # Pre-sid tokens (still valid up to TTL): bind sessions to *this exact
+            # token instance* so the owner keeps working until expiry, while a
+            # different token — even for the same email — cannot join the session.
+            digest = hashlib.sha256(f"{body}.{sig}".encode("ascii")).hexdigest()[:32]
+            raw_sid = f"sid:legacy:{digest}"
         return AccessTokenClaims(
             email=email,
             company=company,

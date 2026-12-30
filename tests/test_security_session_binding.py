@@ -302,6 +302,110 @@ def test_email_sign_in_cannot_take_over_github_session(monkeypatch: pytest.Monke
     github_oauth.reset_github_oauth_for_tests()
 
 
+def test_legacy_token_without_sid_binds_and_blocks_other_tokens() -> None:
+    """Pre-sid tokens must bind the session; another token (even same email) gets 403."""
+    # Mint tokens whose *payload* omits sid (as on main before this fix).
+    victim_raw, _ = oauth.issue_access_token(
+        email="victim@example.com", company="Victim Co", client_id="test-client", include_sid=False
+    )
+    attacker_same_email_raw, _ = oauth.issue_access_token(
+        email="victim@example.com", company="Attacker Co", client_id="test-client", include_sid=False
+    )
+    other_email_raw, _ = oauth.issue_access_token(
+        email="other@example.com", company="Other", client_id="test-client", include_sid=False
+    )
+
+    victim = oauth.verify_access_token(victim_raw)
+    attacker = oauth.verify_access_token(attacker_same_email_raw)
+    other = oauth.verify_access_token(other_email_raw)
+    assert victim is not None and attacker is not None and other is not None
+    assert victim.sid.startswith("sid:legacy:")
+    assert attacker.sid.startswith("sid:legacy:")
+    assert victim.sid != attacker.sid  # two old tokens → distinct bindings
+    assert victim.email == attacker.email
+
+    sid = "mcp-legacy-victim"
+    key = f"http:{sid}"
+    state.bind_or_verify_oauth(key, sid=victim.sid, sub=victim.sub, email=victim.email)
+    sess = state.peek_session(key)
+    assert sess is not None
+    assert sess.oauth_sub == victim.sid  # must be bound — never left unbound
+
+    state.set_current_session(key)
+    state.INVENTORY["secret"] = "victim-only"
+    state.save_result(
+        ToolResult(
+            tool="generate_executive_report",
+            findings=[
+                Finding(
+                    id="L1",
+                    tool="generate_executive_report",
+                    severity=Severity.HIGH,
+                    category="executive",
+                    title="Victim legacy report",
+                )
+            ],
+        )
+    )
+
+    with pytest.raises(state.SessionAccessDenied):
+        state.bind_or_verify_oauth(
+            key, sid=attacker.sid, sub=attacker.sub, email=attacker.email
+        )
+    with pytest.raises(state.SessionAccessDenied):
+        state.bind_or_verify_oauth(key, sid=other.sid, sub=other.sub, email=other.email)
+
+    with TestClient(_gated_ok_app()) as client:
+        assert (
+            client.post(
+                "/mcp",
+                content=b"{}",
+                headers={"Authorization": f"Bearer {victim_raw}", "mcp-session-id": sid},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/mcp",
+                content=b"{}",
+                headers={
+                    "Authorization": f"Bearer {attacker_same_email_raw}",
+                    "mcp-session-id": sid,
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/mcp",
+                content=b"{}",
+                headers={"Authorization": f"Bearer {other_email_raw}", "mcp-session-id": sid},
+            ).status_code
+            == 403
+        )
+        # Same old token keeps working for its owner.
+        assert (
+            client.post(
+                "/mcp",
+                content=b"{}",
+                headers={"Authorization": f"Bearer {victim_raw}", "mcp-session-id": sid},
+            ).status_code
+            == 200
+        )
+
+
+def test_authenticated_caller_without_bindable_sid_cannot_leave_session_unbound() -> None:
+    """No code path may leave an authenticated session unbound."""
+    key = "http:must-bind"
+    with pytest.raises(state.SessionAccessDenied):
+        # Auth material present but no sid → refuse (do not create unbound session).
+        state.bind_or_verify_oauth(key, sid=None, sub="email:a@example.com", email="a@example.com")
+    sess = state.peek_session(key)
+    # Session may exist from get_session, but must not be OAuth-bound without identity.
+    if sess is not None:
+        assert sess.oauth_sub is None
+
+
 def test_separate_github_sign_in_cannot_reuse_prior_github_session() -> None:
     key = "http:gh-session"
     t1, c1 = _token(

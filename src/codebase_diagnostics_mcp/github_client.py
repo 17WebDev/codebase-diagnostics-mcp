@@ -103,18 +103,26 @@ def _safe_error_fragment(value: str, *, max_len: int = 64) -> str:
 
 
 def is_valid_owner_or_repo_name(name: str) -> bool:
-    """True for a single GitHub owner or repo name; rejects ``.`` and ``..``."""
-    text = (name or "").strip()
-    if not text or text in {".", ".."}:
+    """True for a single GitHub owner or repo name; rejects ``.``, ``..``, whitespace."""
+    # Do not strip-to-fix: leading/trailing/embedded whitespace (incl. newlines)
+    # must be a clean refusal, never passed through to httpx.
+    text = "" if name is None else str(name)
+    if not text or text != text.strip():
+        return False
+    if text in {".", ".."}:
         return False
     if "/" in text or "\\" in text:
+        return False
+    if any(ch.isspace() for ch in text):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return False
     return bool(OWNER_REPO_NAME_RE.match(text))
 
 
 def validate_owner_repo(owner: str, repo: str) -> tuple[str, str]:
-    owner_s = (owner or "").strip()
-    repo_s = (repo or "").strip()
+    owner_s = "" if owner is None else str(owner)
+    repo_s = "" if repo is None else str(repo)
     if not is_valid_owner_or_repo_name(owner_s) or not is_valid_owner_or_repo_name(repo_s):
         raise GitHubError("Invalid repository owner or name. Expected owner/repo.")
     return owner_s, repo_s

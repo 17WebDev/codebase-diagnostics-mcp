@@ -228,9 +228,8 @@ def oauth_identity_key(
 ) -> str | None:
     """Resolve the session-binding identity.
 
-    Binding requires a per-token ``sid``. Stable ``sub`` / email alone are never
-    enough — that would let a separate email sign-in that typed the same address
-    take over another client's ``mcp-session-id``.
+    Binding requires a per-token ``sid`` (including synthesized ``sid:legacy:…``
+    for pre-fix tokens). Stable ``sub`` / email alone are never enough.
     """
     if sid is not None:
         value = str(sid).strip()
@@ -239,7 +238,6 @@ def oauth_identity_key(
         if value:
             # Accept raw token sid bytes by namespacing.
             return value if value.startswith("sid:") else f"sid:{value}"
-    # Legacy tokens without sid cannot bind or join sessions (fail closed).
     _ = (sub, email)  # retained in signature for call-site compatibility
     return None
 
@@ -253,6 +251,13 @@ def bind_or_verify_oauth(
 ) -> SessionState:
     identity = oauth_identity_key(sid=sid, sub=sub, email=email)
     principal = oauth_principal_key(sub=sub, email=email)
+    authenticated = bool((sid or "").strip() or (sub or "").strip() or (email or "").strip())
+    # Fail closed: an authenticated caller must always have a bindable sign-in id.
+    # Never leave an authenticated session unbound (legacy takeover regression).
+    if authenticated and identity is None:
+        raise SessionAccessDenied(
+            "Authenticated OAuth token is missing a bindable sign-in id."
+        )
     sess = get_session(key)
     with _lock:
         if sess.oauth_sub:
@@ -277,6 +282,8 @@ def bind_or_verify_oauth(
                 sess.oauth_email = principal[6:]
             else:
                 sess.oauth_email = display_email or None
+            return sess
+        # Unauthenticated local/stdio path only — no OAuth material provided.
         return sess
 
 

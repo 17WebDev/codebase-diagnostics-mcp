@@ -138,6 +138,9 @@ def connect_repo(
         "ref": branch,
         "full_name": meta.get("full_name") or f"{owner}/{repo}",
     }
+    license_spdx = (
+        (meta.get("license") or {}).get("spdx_id") if isinstance(meta.get("license"), dict) else None
+    )
     state.INVENTORY.update(
         {
             "owner": sanitize_untrusted(owner, max_len=128),
@@ -150,7 +153,7 @@ def connect_repo(
             "size_kb": meta.get("size"),
             "pushed_at": meta.get("pushed_at"),
             "created_at": meta.get("created_at"),
-            "license": (meta.get("license") or {}).get("spdx_id") if isinstance(meta.get("license"), dict) else None,
+            "license": sanitize_untrusted(license_spdx, max_len=64) if license_spdx else None,
             "topics": safe_meta.get("topics") or [],
             "description": safe_meta.get("description"),
             "tree_count": len(tree),
@@ -161,57 +164,106 @@ def connect_repo(
     return client, meta, tree
 
 
+# GitHub-derived string scalar fields that must be marked untrusted.
+_EXTERNAL_STRING_KEYS = frozenset(
+    {
+        "full_name",
+        "description",
+        "repository",
+        "primary_language",
+        "language",
+        "default_branch",
+        "ref",
+        "license_spdx",
+        "license",
+        "error",
+    }
+)
+
+# Dicts whose keys are GitHub-controlled (dirs, authors, languages, extensions).
+_EXTERNAL_MAPPING_KEYS = frozenset(
+    {
+        "top_commit_authors",
+        "top_level_dirs",
+        "languages",
+        "ext_counts",
+    }
+)
+
+# Lists of GitHub-controlled strings (paths, topics, deps, dir names).
+_EXTERNAL_LIST_KEYS = frozenset(
+    {
+        "topics",
+        "manifests",
+        "key_dependencies",
+        "test_directories",
+    }
+)
+
+# Server-owned labels / structure — never wrap these.
+_PASS_THROUGH_KEYS = frozenset(
+    {
+        "ok",
+        "framing",
+        "own_ip_signal",
+        "decision",
+        "format",
+        "tools_run",
+        "modules_run",
+        "severity_counts",
+        "markdown",
+        "html",
+        "content",
+        "stabilization_90_day",
+        "modules",
+        "cta",
+        "scores",
+        "rubric_factors",
+        "frameworks",
+        "databases",
+        "cloud_infra",
+        "frameworks_detected",
+    }
+)
+
+
+def _sanitize_inventory(inv: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize a report/session inventory dict for emission."""
+    if not isinstance(inv, dict):
+        return {}
+    return _sanitize_summary(inv)
+
+
 def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Mark external string fields in a tool summary; leave scores/bools intact."""
     out: dict[str, Any] = {}
     for key, value in summary.items():
-        if key in {
-            "ok",
-            "framing",
-            "own_ip_signal",
-            "decision",
-            "format",
-            "tools_run",
-            "severity_counts",
-            "report",
-            "markdown",
-            "html",
-            "content",
-            "stabilization_90_day",
-            "modules",
-            "cta",
-        }:
+        if key in _PASS_THROUGH_KEYS:
             out[key] = value
             continue
-        if key in {"full_name", "description", "repository", "primary_language", "ref", "error"}:
+        if key == "report" and isinstance(value, dict):
+            # Nested executive report: sanitize inventory + repository/ref strings.
+            nested = dict(value)
+            if isinstance(nested.get("inventory"), dict):
+                nested["inventory"] = _sanitize_inventory(nested["inventory"])
+            if nested.get("repository") is not None:
+                nested["repository"] = sanitize_untrusted(nested.get("repository"))
+            if nested.get("ref") is not None:
+                nested["ref"] = sanitize_untrusted(nested.get("ref"))
+            out[key] = nested
+            continue
+        if key in _EXTERNAL_STRING_KEYS:
             out[key] = sanitize_untrusted(value) if value is not None else value
             continue
-        if key in {"topics", "manifests", "key_dependencies"}:
-            # External GitHub strings (topics, paths, dependency names).
+        if key in _EXTERNAL_LIST_KEYS:
             if isinstance(value, list):
                 out[key] = sanitize_untrusted_list(value)
             else:
                 out[key] = value
             continue
-        if key in {"frameworks", "databases", "cloud_infra"}:
-            # Server-derived labels from fixed hint tables — keep client-stable.
-            out[key] = value
-            continue
-        if key == "top_commit_authors":
-            # Author logins/names are attacker-controlled JSON keys — mark them.
+        if key in _EXTERNAL_MAPPING_KEYS:
             if isinstance(value, dict):
                 out[key] = sanitize_untrusted_mapping(value)
-            else:
-                out[key] = value
-            continue
-        if key == "languages":
-            # Preserve language name keys for clients; still strip controls.
-            if isinstance(value, dict):
-                out[key] = {
-                    sanitize_untrusted(str(k), max_len=128, mark=False): int(v)
-                    for k, v in value.items()
-                    if isinstance(v, (int, float))
-                }
             else:
                 out[key] = value
             continue

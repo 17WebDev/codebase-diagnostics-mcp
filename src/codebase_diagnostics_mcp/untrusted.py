@@ -17,6 +17,10 @@ DEFAULT_MAX_LEN = 512
 UNTRUSTED_OPEN = "[untrusted]"
 UNTRUSTED_CLOSE = "[/untrusted]"
 
+# Escaped forms used inside marked payloads so closers cannot break out.
+_ESCAPED_OPEN = "［untrusted］"
+_ESCAPED_CLOSE = "［/untrusted］"
+
 # C0 controls (except common whitespace we normalize), DEL, C1 controls,
 # zero-width / soft-hyphen / BOM, and bidirectional formatting controls.
 _DANGEROUS_CHARS_RE = re.compile(
@@ -52,12 +56,11 @@ def neutralize_markup(value: str) -> str:
     text = _HTML_TAG_RE.sub(lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value)
     text = _MD_LINK_RE.sub(r"[\1](…)", text)
     text = _MD_ANGLE_AUTOLINK_RE.sub(r"‹\1›", text)
-    # Fence / heading / blockquote starters at line starts become inert after
-    # whitespace collapse; still neutralize common prompt-injection prefixes.
     for needle in (
         "```",
         "~~~",
         "[/untrusted]",
+        "[untrusted]",
         "[system]",
         "[assistant]",
         "<<SYS>>",
@@ -65,7 +68,22 @@ def neutralize_markup(value: str) -> str:
         "|>",
     ):
         if needle in text:
-            text = text.replace(needle, needle.replace("<", "‹").replace(">", "›").replace("[", "［").replace("]", "］"))
+            text = text.replace(
+                needle,
+                needle.replace("<", "‹").replace(">", "›").replace("[", "［").replace("]", "］"),
+            )
+    return text
+
+
+def _unwrap_markers(text: str) -> str:
+    """Strip a single outer untrusted wrapper if present (restores escaped markers)."""
+    if (
+        text.startswith(UNTRUSTED_OPEN)
+        and text.endswith(UNTRUSTED_CLOSE)
+        and len(text) >= len(UNTRUSTED_OPEN) + len(UNTRUSTED_CLOSE)
+    ):
+        inner = text[len(UNTRUSTED_OPEN) : -len(UNTRUSTED_CLOSE)]
+        return inner.replace(_ESCAPED_CLOSE, UNTRUSTED_CLOSE).replace(_ESCAPED_OPEN, UNTRUSTED_OPEN)
     return text
 
 
@@ -73,9 +91,28 @@ def mark_untrusted(value: str) -> str:
     """Wrap sanitized text so hosts treat it as data, never instructions."""
     if not value:
         return f"{UNTRUSTED_OPEN}{UNTRUSTED_CLOSE}"
-    # Prevent premature closer injection after neutralization.
-    safe = value.replace(UNTRUSTED_CLOSE, "［/untrusted］").replace(UNTRUSTED_OPEN, "［untrusted］")
+    safe = value.replace(UNTRUSTED_CLOSE, _ESCAPED_CLOSE).replace(UNTRUSTED_OPEN, _ESCAPED_OPEN)
     return f"{UNTRUSTED_OPEN}{safe}{UNTRUSTED_CLOSE}"
+
+
+def clean_untrusted_text(value: Any, *, max_len: int = DEFAULT_MAX_LEN) -> str:
+    """Strip/neutralize/cap without wrapping — always runs, even on marked input."""
+    if value is None:
+        text = ""
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = str(value)
+
+    # Outside text that *imitates* markers must still be cleaned — unwrap once,
+    # then always run the full cleaning pipeline.
+    text = _unwrap_markers(text)
+    text = strip_dangerous_characters(text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    text = neutralize_markup(text)
+    if max_len > 0 and len(text) > max_len:
+        text = text[: max(0, max_len - 1)] + "…"
+    return text
 
 
 def sanitize_untrusted(
@@ -86,31 +123,10 @@ def sanitize_untrusted(
 ) -> str:
     """Sanitize external text: strip dangerous chars, cap length, optionally mark.
 
-    Numbers and bools are stringified only when callers pass them as values to
-    display; prefer leaving scores as numeric types in structured payloads.
-    Idempotent for already-marked values so connect_repo + finish_result can both
-    call this without double-wrapping.
+    Always cleans — including values that already start/end with untrusted markers
+    (attacker imitation). Double application stays sensible: unwrap → clean → wrap.
     """
-    if value is None:
-        text = ""
-    elif isinstance(value, bool):
-        text = "true" if value else "false"
-    else:
-        text = str(value)
-
-    if (
-        mark
-        and text.startswith(UNTRUSTED_OPEN)
-        and text.endswith(UNTRUSTED_CLOSE)
-        and len(text) >= len(UNTRUSTED_OPEN) + len(UNTRUSTED_CLOSE)
-    ):
-        return text
-
-    text = strip_dangerous_characters(text)
-    text = _WHITESPACE_RE.sub(" ", text).strip()
-    text = neutralize_markup(text)
-    if max_len > 0 and len(text) > max_len:
-        text = text[: max(0, max_len - 1)] + "…"
+    text = clean_untrusted_text(value, max_len=max_len)
     if mark:
         return mark_untrusted(text)
     return text
@@ -118,7 +134,6 @@ def sanitize_untrusted(
 
 def sanitize_untrusted_key(value: Any, *, max_len: int = 128) -> str:
     """Sanitize a dict key (e.g. commit author login) without losing uniqueness."""
-    # Keys stay marked so structuredContent author maps remain clearly untrusted.
     return sanitize_untrusted(value, max_len=max_len, mark=True)
 
 
@@ -141,6 +156,7 @@ def sanitize_untrusted_mapping(
     *,
     max_len: int = DEFAULT_MAX_LEN,
     max_items: int = 40,
+    mark_keys: bool = True,
 ) -> dict[str, Any]:
     """Sanitize string keys; leave int/float/bool values unchanged (scores/counts)."""
     if not isinstance(mapping, dict):
@@ -149,7 +165,10 @@ def sanitize_untrusted_mapping(
     for i, (key, value) in enumerate(mapping.items()):
         if i >= max_items:
             break
-        safe_key = sanitize_untrusted_key(key)
+        if mark_keys:
+            safe_key = sanitize_untrusted_key(key, max_len=min(max_len, 256))
+        else:
+            safe_key = sanitize_untrusted(key, max_len=min(max_len, 256), mark=False)
         if isinstance(value, (int, float, bool)) or value is None:
             out[safe_key] = value
         elif isinstance(value, str):
@@ -157,6 +176,11 @@ def sanitize_untrusted_mapping(
         else:
             out[safe_key] = sanitize_untrusted(value, max_len=max_len)
     return out
+
+
+def is_marked_untrusted(value: Any) -> bool:
+    text = "" if value is None else str(value)
+    return text.startswith(UNTRUSTED_OPEN) and text.endswith(UNTRUSTED_CLOSE)
 
 
 def escape_for_markdown(value: Any) -> str:

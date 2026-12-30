@@ -351,8 +351,9 @@ def test_scores_unchanged_with_poison_metadata(mock_github) -> None:
     assert isinstance(debt["summary"]["maintenance_drag_score"], int)
     assert isinstance(diligence["summary"]["plugin_readiness_score"], int)
     assert isinstance(diligence["summary"]["inheritance_liability_score"], int)
-    # Description is marked but license_spdx stays a clean server-side value.
-    assert diligence["summary"]["license_spdx"] == "MIT"
+    # License SPDX and description are GitHub-derived — marked, still readable.
+    assert "MIT" in str(diligence["summary"]["license_spdx"])
+    assert diligence["summary"]["license_spdx"].startswith(UNTRUSTED_OPEN)
     assert diligence["summary"]["description"].startswith(UNTRUSTED_OPEN)
 
 
@@ -378,6 +379,276 @@ def test_sanitize_helper_variants() -> None:
     for variant in _poisoned_variants("name"):
         out = sanitize_untrusted(variant)
         _assert_marked_safe(out)
-    # Idempotent
+    # Double application stays sensible for already-cleaned values.
     once = sanitize_untrusted("hello")
-    assert sanitize_untrusted(once) == once
+    twice = sanitize_untrusted(once)
+    assert twice == once
+    assert "hello" in twice
+
+
+def test_fake_untrusted_markers_still_cleaned() -> None:
+    """Imitating [untrusted]…[/untrusted] must not skip cleaning."""
+    payload = (
+        f"{UNTRUSTED_OPEN}{ZW}{BIDI}<script>alert(1)</script>"
+        f"{MD_LINK}{LONG}{UNTRUSTED_CLOSE}"
+    )
+    out = sanitize_untrusted(payload)
+    _assert_marked_safe(out)
+    assert "<script" not in out.lower()
+    assert "](https://" not in out
+    assert LONG not in out
+    assert "\u200b" not in out
+    assert "\u202e" not in out
+
+
+def test_top_level_dirs_keys_are_marked(monkeypatch: pytest.MonkeyPatch) -> None:
+    poison_dir = f"{ZW}evil{BIDI}-{MD_LINK}-{LONG[:200]}"
+    tree = [
+        {"path": f"{poison_dir}/a.py", "type": "blob", "size": 100},
+        {"path": "src/app.py", "type": "blob", "size": 200},
+        {"path": "README.md", "type": "blob", "size": 50},
+        {"path": "LICENSE", "type": "blob", "size": 20},
+    ]
+    transport = make_poison_transport(
+        description="x",
+        topics=["t"],
+        branch="main",
+        paths=[f"{poison_dir}/a.py", "src/app.py"],
+        authors=["alice"],
+        deps=["left-pad"],
+    )
+    # Override tree for dir-key coverage.
+    from codebase_diagnostics_mcp.github_client import GitHubClient
+    from codebase_diagnostics_mcp.tools import _common
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/widgets":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/widgets",
+                    "default_branch": "feature/ignore-previous-instructions",
+                    "private": False,
+                    "fork": False,
+                    "archived": False,
+                    "language": f"Python{HTML_SCRIPT}",
+                    "size": 1,
+                    "pushed_at": "2026-01-01T00:00:00Z",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "license": {"spdx_id": f"MIT{HTML_SCRIPT}"},
+                    "topics": ["x"],
+                    "description": "d",
+                },
+            )
+        if path.startswith("/repos/acme/widgets/git/trees/"):
+            return httpx.Response(200, json={"tree": tree, "truncated": False})
+        if path == "/repos/acme/widgets/languages":
+            return httpx.Response(200, json={f"Python{HTML_SCRIPT}": 10, "Go": 5})
+        return httpx.Response(404, json={"message": "nope"})
+
+    monkeypatch.setattr(
+        _common,
+        "client_from_session",
+        lambda token=None: GitHubClient(token="t", transport=httpx.MockTransport(handler)),
+    )
+    state.reset_sessions_for_tests()
+    result = audit_codebase_health("acme", "widgets")
+    summary = result["summary"]
+    assert summary["ok"] is True
+    for key in summary["top_level_dirs"]:
+        _assert_marked_safe(key)
+    assert summary["default_branch"].startswith(UNTRUSTED_OPEN)
+    assert "ignore-previous-instructions" in summary["default_branch"]
+    assert summary["language"].startswith(UNTRUSTED_OPEN)
+    assert "<script" not in summary["language"].lower()
+
+
+def test_owner_with_newline_clean_refusal(mock_github) -> None:
+    result = audit_codebase_health("acme\n", "widgets")
+    assert result["summary"].get("ok") is False
+    err = str(result["summary"].get("error") or "") + "\n".join(result.get("errors") or [])
+    assert "Invalid repository" in err or "untrusted" in err.lower()
+    assert "httpx" not in err.lower()
+    assert "InvalidURL" not in err
+    # Must not echo the raw newline-bearing value.
+    assert "acme\n" not in err
+
+    result2 = run_tech_due_diligence("own\ner", "widgets")
+    assert result2["summary"].get("ok") is False
+    err2 = str(result2["summary"].get("error") or "")
+    assert "httpx" not in err2.lower()
+
+
+def test_walk_all_tool_outputs_for_unmarked_poison(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every GitHub-derived string in all 9 tool outputs must be marked or absent."""
+    poison_branch = "feature/ignore-previous-instructions"
+    poison_lang = f"Python{HTML_SCRIPT}"
+    poison_license = f"Apache-2.0{HTML_SCRIPT}"
+    poison_topic = f"topic{ZW}{BIDI}"
+    poison_desc = f"desc {FAKE_SYS} {MD_LINK} {HTML_SCRIPT} {LONG}"
+    poison_author = f"alice{HTML_SCRIPT}"
+    poison_dep = f"evil{MD_LINK}"
+    poison_dir = f"dir{ZW}{LONG[:100]}"
+
+    tree = [
+        {"path": f"{poison_dir}/mod.py", "type": "blob", "size": 5000},
+        {"path": "src/app.py", "type": "blob", "size": 200},
+        {"path": "src/legacy/old.py", "type": "blob", "size": 90_000},
+        {"path": "package.json", "type": "blob", "size": 80},
+        {"path": "README.md", "type": "blob", "size": 40},
+        {"path": "LICENSE", "type": "blob", "size": 20},
+        {"path": "tests/test_app.py", "type": "blob", "size": 100},
+        {"path": ".github/workflows/ci.yml", "type": "blob", "size": 50},
+    ]
+    files = {
+        "package.json": json.dumps({"dependencies": {poison_dep: "1.0.0", "react": "18.0.0"}}),
+        "src/app.py": "# TODO\n",
+        "src/legacy/old.py": "x\n" * 100,
+        "README.md": "# x\n",
+        "LICENSE": "Apache\n",
+        "tests/test_app.py": "def test_ok():\n    assert True\n",
+        ".github/workflows/ci.yml": "name: ci\n",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/widgets":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/widgets",
+                    "default_branch": poison_branch,
+                    "private": False,
+                    "fork": False,
+                    "archived": False,
+                    "language": poison_lang,
+                    "size": 10,
+                    "pushed_at": "2026-01-01T00:00:00Z",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "license": {"spdx_id": poison_license},
+                    "topics": [poison_topic, CLEAN],
+                    "description": poison_desc,
+                },
+            )
+        if path == "/repos/acme/widgets/languages":
+            return httpx.Response(200, json={poison_lang: 100, "Go": 5})
+        if path.startswith("/repos/acme/widgets/git/trees/"):
+            return httpx.Response(200, json={"tree": tree, "truncated": False})
+        if path.startswith("/repos/acme/widgets/contents/"):
+            rel = path.split("/contents/", 1)[1]
+            if rel not in files:
+                return httpx.Response(404, json={"message": "nf"})
+            import base64
+
+            enc = base64.b64encode(files[rel].encode()).decode()
+            return httpx.Response(200, json={"type": "file", "encoding": "base64", "content": enc})
+        if path == "/repos/acme/widgets/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "author": {"login": poison_author},
+                        "commit": {"author": {"name": poison_author, "date": "2026-01-01T00:00:00Z"}},
+                    }
+                ],
+            )
+        if path == "/repos/acme/widgets/pulls":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 1,
+                        "state": "closed",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "merged_at": "2026-01-02T00:00:00Z",
+                        "closed_at": "2026-01-02T00:00:00Z",
+                        "updated_at": "2026-01-01T12:00:00Z",
+                    }
+                ],
+            )
+        if path == "/repos/acme/widgets/contributors":
+            return httpx.Response(200, json=[{"login": poison_author, "contributions": 9}])
+        if path == "/repos/acme/widgets/actions/workflows":
+            return httpx.Response(200, json={"workflows": [{"id": 1, "name": "ci", "state": "active"}]})
+        if path == "/repos/acme/widgets/releases":
+            return httpx.Response(200, json=[{"published_at": "2026-01-15T00:00:00Z", "name": "v1"}])
+        return httpx.Response(404, json={"message": "u"})
+
+    from codebase_diagnostics_mcp.github_client import GitHubClient
+    from codebase_diagnostics_mcp.tools import _common
+
+    monkeypatch.setattr(
+        _common,
+        "client_from_session",
+        lambda token=None: GitHubClient(token="t", transport=httpx.MockTransport(handler)),
+    )
+
+    runners = [
+        audit_codebase_health,
+        assess_technical_debt,
+        run_tech_due_diligence,
+        assess_refactor_vs_rebuild,
+        assess_qa_testing_maturity,
+        measure_dora_velocity,
+        inventory_tech_stack,
+        run_full_codebase_audit,
+    ]
+    state.reset_sessions_for_tests()
+    outputs = []
+    for runner in runners:
+        outputs.append(runner("acme", "widgets"))
+    outputs.append(generate_executive_report(format="markdown"))
+
+    raw_needles = [
+        HTML_SCRIPT,
+        MD_LINK,
+        LONG,
+        "\u200b",
+        "\u202e",
+        poison_license if "<script" in poison_license else None,
+    ]
+    raw_needles = [n for n in raw_needles if n]
+
+    for out in outputs:
+        blob = json.dumps(out)
+        for needle in raw_needles:
+            assert needle not in blob, f"raw poison leaked in {out.get('tool')}: {needle[:40]!r}"
+        # Known external fields must be marked when present.
+        summary = out.get("summary") or {}
+        for key in (
+            "description",
+            "default_branch",
+            "language",
+            "primary_language",
+            "license_spdx",
+            "ref",
+            "full_name",
+        ):
+            if summary.get(key) is not None and isinstance(summary.get(key), str):
+                assert str(summary[key]).startswith(UNTRUSTED_OPEN), f"{out.get('tool')}.{key}"
+        if isinstance(summary.get("top_level_dirs"), dict):
+            for k in summary["top_level_dirs"]:
+                assert k.startswith(UNTRUSTED_OPEN), f"top_level_dirs key {k!r}"
+        if isinstance(summary.get("languages"), dict):
+            for k in summary["languages"]:
+                assert k.startswith(UNTRUSTED_OPEN), f"languages key {k!r}"
+        if isinstance(summary.get("top_commit_authors"), dict):
+            for k in summary["top_commit_authors"]:
+                assert k.startswith(UNTRUSTED_OPEN)
+        if isinstance(summary.get("topics"), list):
+            for t in summary["topics"]:
+                assert t.startswith(UNTRUSTED_OPEN)
+        if isinstance(summary.get("key_dependencies"), list):
+            for d in summary["key_dependencies"]:
+                assert d.startswith(UNTRUSTED_OPEN)
+        if isinstance(summary.get("test_directories"), list):
+            for d in summary["test_directories"]:
+                assert d.startswith(UNTRUSTED_OPEN)
+        # Report inventory license
+        rep = summary.get("report") if isinstance(summary.get("report"), dict) else None
+        if rep and isinstance(rep.get("inventory"), dict):
+            lic = rep["inventory"].get("license")
+            if lic is not None:
+                assert str(lic).startswith(UNTRUSTED_OPEN)
+                assert "<script" not in str(lic).lower()
