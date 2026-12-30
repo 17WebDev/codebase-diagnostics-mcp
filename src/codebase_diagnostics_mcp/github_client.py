@@ -26,11 +26,14 @@ MANIFEST_BASENAMES = frozenset(
         "package-lock.json",
         "yarn.lock",
         "pnpm-lock.yaml",
+        "npm-shrinkwrap.json",
         "requirements.txt",
         "requirements-dev.txt",
         "Pipfile",
         "Pipfile.lock",
         "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
         "pyproject.toml",
         "setup.py",
         "setup.cfg",
@@ -48,16 +51,17 @@ MANIFEST_BASENAMES = frozenset(
         "Dockerfile",
         "docker-compose.yml",
         "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
         "render.yaml",
         "netlify.toml",
         "vercel.json",
         "wrangler.toml",
         "serverless.yml",
         "serverless.yaml",
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "COPYING",
+        # LICENSE / README / COPYING are intentionally excluded: they are prose,
+        # not dependency manifests, and substring scans false-positive on words
+        # like "express" (MIT "EXPRESS OR IMPLIED").
     }
 )
 
@@ -492,7 +496,12 @@ class GitHubClient:
             if not path:
                 continue
             base = path.rsplit("/", 1)[-1]
+            base_l = base.lower()
             if base in MANIFEST_BASENAMES or path.endswith(MANIFEST_SUFFIXES):
+                paths.append(path)
+                continue
+            # requirements*.txt variants (requirements-test.txt, requirements_dev.txt, …)
+            if base_l.startswith("requirements") and base_l.endswith(".txt"):
                 paths.append(path)
                 continue
             if any(hint in path for hint in INFRA_PATH_HINTS):

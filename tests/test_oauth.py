@@ -30,7 +30,7 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
@@ -590,22 +590,25 @@ def test_mcp_accepts_valid_bearer_when_require_oauth_true(monkeypatch: pytest.Mo
 def test_forward_oauth_lead_payload_company_domain(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
     captured: dict = {}
 
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
         captured["url"] = url
         captured["body"] = payload
         captured["timeout"] = timeout
-        return 200, b'{"ok":true,"lead_id":"L1"}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true,"lead_id":"L1"}')
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_post)
     result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven Tech")
     assert result["sent"] is True
     assert result["lead_id"] == "L1"
     assert result["email_domain_type"] == "Company Domain"
     assert result["tags"] == ["Codebase Diagnostics MCP", "Company Domain"]
-    assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == "https://127.0.0.1:9/test-leads"
     assert captured["timeout"] <= 5.0
+    assert oauth.DEFAULT_LEAD_WEBHOOK_URL == "https://ost-crm.onrender.com/api/public/leads"
     assert captured["body"]["source"] == "Codebase Diagnostics MCP"
     assert captured["body"]["email"] == "ops@oneseventech.com"
     assert captured["body"]["company"] == "OneSeven Tech"
@@ -618,6 +621,7 @@ def test_forward_oauth_lead_payload_company_domain(
         row.get("event") == "oauth_lead_forward" and row.get("email_domain_type") == "Company Domain"
         for row in logged
     )
+    assert all("email" not in row or row.get("event") != "oauth_lead_forward" for row in logged)
 
 
 def test_forward_oauth_lead_skips_personal_email(
@@ -626,7 +630,7 @@ def test_forward_oauth_lead_skips_personal_email(
     def boom(*a, **k):  # noqa: ARG001
         raise AssertionError("CRM must not be called for personal email")
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", boom)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", boom)
     result = oauth.forward_oauth_lead("person@gmail.com", "Acme")
     assert result["sent"] is False
     assert result.get("skipped") is True

@@ -41,7 +41,7 @@ def _hardening_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
@@ -493,16 +493,16 @@ def test_http_post_json_async_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_forward_oauth_lead_uses_short_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
     captured: dict = {}
 
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
         captured["timeout"] = timeout
         captured["url"] = url
-        return 200, b'{"ok":true,"lead_id":"L1"}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true,"lead_id":"L1"}')
 
-    monkeypatch.setattr(oauth, "http_post_json", fake_post)
-    # Patch where it's used — oauth imports the function by name.
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_post)
     result = oauth.forward_oauth_lead("ops@oneseventech.com", "OneSeven")
     assert result["sent"] is True
     assert captured["timeout"] == oauth.INSTANTLY_REQUEST_TIMEOUT_SECONDS

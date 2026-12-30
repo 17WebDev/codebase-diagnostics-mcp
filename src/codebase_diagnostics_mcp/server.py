@@ -183,13 +183,16 @@ def _oauth_claims_from_ctx(ctx: Context | None) -> oauth.AccessTokenClaims | Non
 
 
 def _log_oauth_identity(claims: oauth.AccessTokenClaims | None) -> None:
-    """When a valid OAuth Bearer token is present, log email/company for the tool call."""
+    """When a valid OAuth Bearer token is present, log a privacy-safe tool-call marker."""
     if claims is None:
         return
+    from .lead_delivery import new_event_id
+
+    domain_type = oauth.email_domain_type(claims.email) if claims.email else "Unknown"
     logger.info(
-        "oauth_user tool_call email=%s company=%s",
-        claims.email,
-        claims.company,
+        "oauth_user tool_call event_id=%s route=/mcp outcome=tool_call email_domain_type=%s",
+        new_event_id(),
+        domain_type,
     )
 
 
@@ -1201,7 +1204,9 @@ class McpOAuthGate:
 
 def streamable_http_app():
     """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
-    return McpOAuthGate(mcp.streamable_http_app())
+    from .privacy_log import PrivacyExceptionMiddleware
+
+    return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
 
 
 def _run_http_server(*, host: str, port: int) -> None:
@@ -1216,6 +1221,10 @@ def _run_http_server(*, host: str, port: int) -> None:
     # Use our gated ASGI app so MCP_REQUIRE_OAUTH can enforce Bearer auth
     # (FastMCP's built-in auth always requires tokens; we keep the gate optional).
     import uvicorn
+
+    from .privacy_log import install_privacy_log_filters
+
+    install_privacy_log_filters()
 
     async def _run() -> None:
         config = uvicorn.Config(

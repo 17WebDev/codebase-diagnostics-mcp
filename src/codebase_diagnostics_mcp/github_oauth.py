@@ -494,45 +494,69 @@ async def complete_github_callback(
 
     async def _forward_enriched_lead() -> dict[str, Any]:
         """Reuse OAuth lead gates but POST the GitHub-enriched payload."""
+        from .lead_delivery import (
+            maybe_enqueue_from_result,
+            new_event_id,
+            post_lead_json_async,
+            resolve_lead_webhook_url,
+        )
         from .oauth import (
             INSTANTLY_REQUEST_TIMEOUT_SECONDS,
             _parse_oauth_lead_response,
             attribution_notes_log,
+            email_domain_type,
             lead_webhook_allowed,
             log_oauth_event,
-            DEFAULT_LEAD_WEBHOOK_URL,
         )
-        from .security import http_post_json_async
-        import os as _os
 
+        event_id = new_event_id()
         if not lead_webhook_allowed(email):
             return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email", "payload": enriched}
-        url = _os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+        url = resolve_lead_webhook_url()
+        if not url:
+            return {"sent": False, "reason": "Lead webhook not configured.", "payload": enriched}
         if not str(url).startswith("https://"):
             return {"sent": False, "reason": "Lead webhook must use HTTPS.", "payload": enriched}
         log_oauth_event(
             {
                 "event": "oauth_lead_forward",
-                "email": enriched["email"],
-                "company": enriched["company"],
-                "github_login": login,
-                "attribution": attribution_notes_log(pending.attribution),
+                "event_id": event_id,
+                "route": "/oauth/github/callback",
+                "outcome": "attempt",
+                "email_domain_type": email_domain_type(email),
+                "attribution_present": attribution_notes_log(pending.attribution),
             }
         )
-        try:
-            status, raw = await http_post_json_async(
-                url, enriched, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
-            )
-            result = _parse_oauth_lead_response(enriched, status, raw)
+        result_post = await post_lead_json_async(
+            url, enriched, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
+        )
+        if result_post.sent:
+            result = _parse_oauth_lead_response(enriched, result_post.status or 200, result_post.raw)
             result["payload"] = enriched
+            result["event_id"] = event_id
             return result
-        except Exception as exc:
-            logger.warning("GitHub OAuth lead webhook failed: %s", type(exc).__name__)
-            return {
-                "sent": False,
-                "reason": f"Webhook failed ({type(exc).__name__}).",
-                "payload": enriched,
-            }
+        if result_post.status is not None:
+            logger.warning(
+                "github_oauth_lead_webhook_failed event_id=%s http_status=%s",
+                event_id,
+                result_post.status,
+            )
+            result = _parse_oauth_lead_response(enriched, result_post.status, result_post.raw)
+            result["payload"] = enriched
+            result["event_id"] = event_id
+            maybe_enqueue_from_result(url, enriched, result_post, event_id=event_id)
+            return result
+        logger.warning(
+            "github_oauth_lead_webhook_failed event_id=%s error_type=transport",
+            event_id,
+        )
+        maybe_enqueue_from_result(url, enriched, result_post, event_id=event_id)
+        return {
+            "sent": False,
+            "reason": result_post.reason or "Webhook failed.",
+            "payload": enriched,
+            "event_id": event_id,
+        }
 
     lead = await _forward_enriched_lead()
     await forward_instantly_lead_async(email, company)
@@ -561,12 +585,14 @@ async def complete_github_callback(
     redirect_url = build_authorize_redirect(
         pending.redirect_uri, code=auth.code, state=pending.mcp_state
     )
+    from .lead_delivery import new_event_id as _new_event_id
+    from .oauth import email_domain_type as _email_domain_type
+
     logger.info(
-        "github_oauth_complete login=%s sub=%s email=%s company=%s lead_sent=%s",
-        login,
-        github_sub,
-        email,
-        company,
+        "github_oauth_complete event_id=%s route=/oauth/github/callback outcome=ok "
+        "email_domain_type=%s lead_sent=%s",
+        _new_event_id(),
+        _email_domain_type(email),
         bool(isinstance(lead, dict) and lead.get("sent")),
     )
     return {

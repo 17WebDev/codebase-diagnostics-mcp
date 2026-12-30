@@ -14,6 +14,9 @@ from codebase_diagnostics_mcp import keys
 from codebase_diagnostics_mcp.security import reset_rate_limiters_for_tests
 from codebase_diagnostics_mcp.server import api_keys_create, api_keys_options, transport_security_settings
 
+# Must match conftest.TEST_LEAD_WEBHOOK_URL — never blank, never the live CRM.
+TEST_LEAD_WEBHOOK_URL = "https://127.0.0.1:9/test-leads"
+
 
 INITIALIZE_PAYLOAD = {
     "jsonrpc": "2.0",
@@ -34,7 +37,7 @@ def _reset_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", TEST_LEAD_WEBHOOK_URL)
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
 
@@ -133,7 +136,11 @@ def test_qa_honeypot_skips_crm_and_marks_qa(client: TestClient, monkeypatch: pyt
     record = keys.get_key(body["key"])
     assert record is not None and record.qa is True
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip().startswith("{")]
-    assert any(e.get("event") == "mcp_key_issued" and e.get("qa") is True for e in logged)
+    issued = [e for e in logged if e.get("event") == "mcp_key_issued"]
+    assert issued and issued[0].get("qa") is True
+    assert "key" not in issued[0]
+    assert "email" not in issued[0]
+    assert "company" not in issued[0]
 
 
 def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
@@ -171,13 +178,17 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     assert forwarded[0]["page"] == "/mcp/aws-diagnostics"
     assert "attribution" in forwarded[0]
 
-    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip().startswith("{")]
-    assert any(
-        e.get("event") == "mcp_key_issued"
-        and e.get("email") == "platform@acme.io"
-        and e.get("company") == "Acme Corp"
-        for e in logged
-    )
+    captured_out = capsys.readouterr().out
+    logged = [json.loads(line) for line in captured_out.splitlines() if line.strip().startswith("{")]
+    issued = [e for e in logged if e.get("event") == "mcp_key_issued"]
+    assert issued
+    assert issued[0].get("email_domain_type") == "Company Domain"
+    assert issued[0].get("route") == "/api/keys"
+    assert "event_id" in issued[0]
+    assert "key" not in issued[0] and "email" not in issued[0] and "company" not in issued[0]
+    assert "platform@acme.io" not in captured_out
+    assert "Acme Corp" not in captured_out
+    assert body["key"] not in captured_out
     assert keys.get_key(body["key"]) is not None
     assert keys.get_key(body["key"]).lead_forwarded is True
 
@@ -334,26 +345,32 @@ def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[s
     event = json.loads(out.strip().splitlines()[-1])
     assert event["event"] == "mcp_tool_usage"
     assert event["tool"] == "audit_codebase_health"
-    assert event["email"] == "eng@acme.io"
-    assert event["company"] == "Acme"
+    assert event.get("email_domain_type") == "Company Domain"
+    assert "email" not in event
+    assert "company" not in event
+    assert "key" not in event
+    assert issued["key"] not in out
+    assert "eng@acme.io" not in out
     assert "arguments" not in event
     assert "args" not in event
     assert "role_arn" not in event
 
 
 def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
     captured: dict = {}
 
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
         captured["url"] = url
         captured["body"] = payload
         captured["timeout"] = timeout
-        return 200, b'{"ok":true}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json", fake_post)
     result = keys.forward_lead(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics")
     assert result["sent"] is True
-    assert captured["url"] == keys.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == TEST_LEAD_WEBHOOK_URL
     assert captured["timeout"] <= 5.0
     assert captured["body"] == {
         "email": "eng@acme.io",
@@ -361,3 +378,6 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
         "source": "Codebase Diagnostics MCP",
         "page": "/mcp/aws-diagnostics",
     }
+    assert set(captured["body"]) <= keys.LEAD_PAYLOAD_ALLOWED_KEYS
+    # Documented production URL (not used as send fallback).
+    assert keys.DEFAULT_LEAD_WEBHOOK_URL == "https://ost-crm.onrender.com/api/public/leads"

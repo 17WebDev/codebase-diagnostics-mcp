@@ -42,6 +42,15 @@ from .public_url import (
     DEFAULT_PUBLIC_BASE_URL,
     public_base_url as _resolve_public_base_url,
 )
+from .lead_delivery import (
+    INTENDED_LEAD_WEBHOOK_URL,
+    maybe_enqueue_from_result,
+    new_event_id,
+    post_lead_json,
+    post_lead_json_async,
+    privacy_log_event,
+    resolve_lead_webhook_url,
+)
 from .security import (
     DEFAULT_MAX_AUTH_CODES,
     DEFAULT_MAX_CLIENTS,
@@ -225,7 +234,8 @@ def continue_navigation_url_from_html(html_doc: str) -> str | None:
     return html.unescape(match.group(1))
 
 
-DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
+# Documented production CRM URL — never used as an implicit send fallback.
+DEFAULT_LEAD_WEBHOOK_URL = INTENDED_LEAD_WEBHOOK_URL
 INSTANTLY_LEADS_URL = "https://api.instantly.ai/api/v2/leads"
 INSTANTLY_REQUEST_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 OAUTH_LEAD_SOURCE = "Codebase Diagnostics MCP"
@@ -791,9 +801,8 @@ def oauth_lead_payload(
 
 
 def log_oauth_event(payload: dict[str, Any]) -> None:
-    """Emit one structured JSON line for Render logs."""
-    line = json.dumps({"ts": time.time(), **payload}, default=str, separators=(",", ":"))
-    print(line, file=sys.stdout, flush=True)
+    """Emit one structured JSON line for Render logs (no key/email/company)."""
+    privacy_log_event(payload)
 
 
 def _oauth_lead_skip_result(
@@ -846,48 +855,68 @@ def forward_oauth_lead(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """POST the OAuth sign-in lead to the OneSeven CRM webhook (sync, short timeout)."""
+    event_id = new_event_id()
     if not lead_webhook_allowed(email):
         log_oauth_event(
             {
                 "event": "oauth_lead_skipped",
+                "event_id": event_id,
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
                 "reason": "unverified_or_non_work_email",
-                "email": normalize_email(email),
+                "email_domain_type": email_domain_type(email),
             }
         )
         return _oauth_lead_skip_result(
             email, company, "unverified_or_non_work_email", attribution=attribution
         )
-    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
-    if not url.startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    url = (webhook_url or "").strip() or resolve_lead_webhook_url()
+    if not url:
+        return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
+    if not str(url).startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS.", "event_id": event_id}
     payload = oauth_lead_payload(email, company, attribution=attribution)
     log_oauth_event(
         {
             "event": "oauth_lead_forward",
-            "email": payload["email"],
-            "company": payload["company"],
+            "event_id": event_id,
+            "route": "/oauth/authorize",
+            "outcome": "attempt",
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
-            "page": payload.get("page"),
-            "attribution": attribution_notes_log(attribution),
+            "attribution_present": attribution_notes_log(attribution),
         }
     )
-    try:
-        status, raw = http_post_json(
-            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
-        )
-        result = _parse_oauth_lead_response(payload, status, raw)
+    result_post = post_lead_json(url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS)
+    if result_post.sent:
+        result = _parse_oauth_lead_response(payload, result_post.status or 200, result_post.raw)
         result["payload"] = payload
+        result["event_id"] = event_id
         return result
-    except Exception as exc:
-        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
-        return {
-            "sent": False,
-            "reason": f"Webhook failed ({type(exc).__name__}).",
-            "email_domain_type": payload["email_domain_type"],
-            "tags": list(payload["tags"]),
-            "payload": payload,
-        }
+    if result_post.status is not None:
+        logger.warning(
+            "oauth_lead_webhook_failed event_id=%s http_status=%s",
+            event_id,
+            result_post.status,
+        )
+        result = _parse_oauth_lead_response(payload, result_post.status, result_post.raw)
+        result["payload"] = payload
+        result["event_id"] = event_id
+        maybe_enqueue_from_result(url, payload, result_post, event_id=event_id)
+        return result
+    logger.warning(
+        "oauth_lead_webhook_failed event_id=%s error_type=transport",
+        event_id,
+    )
+    maybe_enqueue_from_result(url, payload, result_post, event_id=event_id)
+    return {
+        "sent": False,
+        "reason": result_post.reason or "Webhook failed.",
+        "email_domain_type": payload["email_domain_type"],
+        "tags": list(payload["tags"]),
+        "payload": payload,
+        "event_id": event_id,
+    }
 
 
 async def forward_oauth_lead_async(
@@ -897,73 +926,78 @@ async def forward_oauth_lead_async(
     *,
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
-    """Non-blocking CRM lead forward (httpx.AsyncClient, short timeout)."""
+    """CRM lead forward with a short httpx timeout; failures never raise to the caller."""
+    event_id = new_event_id()
     if not lead_webhook_allowed(email):
         log_oauth_event(
             {
                 "event": "oauth_lead_skipped",
+                "event_id": event_id,
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
                 "reason": "unverified_or_non_work_email",
-                "email": normalize_email(email),
+                "email_domain_type": email_domain_type(email),
             }
         )
         return _oauth_lead_skip_result(
             email, company, "unverified_or_non_work_email", attribution=attribution
         )
-    url = webhook_url or os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
-    if not url.startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+    url = (webhook_url or "").strip() or resolve_lead_webhook_url()
+    if not url:
+        return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
+    if not str(url).startswith("https://"):
+        return {"sent": False, "reason": "Lead webhook must use HTTPS.", "event_id": event_id}
     payload = oauth_lead_payload(email, company, attribution=attribution)
     log_oauth_event(
         {
             "event": "oauth_lead_forward",
-            "email": payload["email"],
-            "company": payload["company"],
+            "event_id": event_id,
+            "route": "/oauth/authorize",
+            "outcome": "attempt",
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
-            "page": payload.get("page"),
-            "attribution": attribution_notes_log(attribution),
+            "attribution_present": attribution_notes_log(attribution),
         }
     )
-    try:
-        status, raw = await http_post_json_async(
-            url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
-        )
-        result = _parse_oauth_lead_response(payload, status, raw)
+    result_post = await post_lead_json_async(
+        url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS
+    )
+    if result_post.sent:
+        result = _parse_oauth_lead_response(payload, result_post.status or 200, result_post.raw)
         result["payload"] = payload
+        result["event_id"] = event_id
         return result
-    except Exception as exc:
-        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
-        return {
-            "sent": False,
-            "reason": f"Webhook failed ({type(exc).__name__}).",
-            "email_domain_type": payload["email_domain_type"],
-            "tags": list(payload["tags"]),
-            "payload": payload,
-        }
+    if result_post.status is not None:
+        logger.warning(
+            "oauth_lead_webhook_failed event_id=%s http_status=%s",
+            event_id,
+            result_post.status,
+        )
+        result = _parse_oauth_lead_response(payload, result_post.status, result_post.raw)
+        result["payload"] = payload
+        result["event_id"] = event_id
+        maybe_enqueue_from_result(url, payload, result_post, event_id=event_id)
+        return result
+    logger.warning(
+        "oauth_lead_webhook_failed event_id=%s error_type=transport",
+        event_id,
+    )
+    maybe_enqueue_from_result(url, payload, result_post, event_id=event_id)
+    return {
+        "sent": False,
+        "reason": result_post.reason or "Webhook failed.",
+        "email_domain_type": payload["email_domain_type"],
+        "tags": list(payload["tags"]),
+        "payload": payload,
+        "event_id": event_id,
+    }
 
 
-def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, str] | None:
-    """Compact attribution dict for structured logs (no secrets)."""
-    if attribution is None or not attribution.has_any():
-        return None
-    out: dict[str, str] = {}
-    for key in (
-        "referrer",
-        "landing_page",
-        "user_agent",
-        "client_id",
-        "client_name",
-        "utm_source",
-        "utm_medium",
-        "utm_campaign",
-        "utm_content",
-        "utm_term",
-        "page",
-    ):
-        value = getattr(attribution, key)
-        if value:
-            out[key] = value
-    return out or None
+def attribution_notes_log(attribution: LeadAttribution | None) -> bool:
+    """Whether attribution was present — never log page/UTM/referrer values."""
+    from .privacy_log import attribution_present_flag
+
+    return attribution_present_flag(attribution)
 
 
 def instantly_credentials() -> tuple[str, str] | None:
@@ -1001,8 +1035,11 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
         log_oauth_event(
             {
                 "event": "oauth_instantly_skipped",
+                "event_id": new_event_id(),
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
                 "reason": "unverified_or_non_work_email",
-                "email": normalize_email(email),
+                "email_domain_type": email_domain_type(email),
             }
         )
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
@@ -1017,9 +1054,9 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
     log_oauth_event(
         {
             "event": "oauth_instantly_forward",
-            "email": payload["email"],
-            "company_name": payload["company_name"],
-            "campaign": campaign_id,
+            "event_id": new_event_id(),
+            "route": "/oauth/authorize",
+            "outcome": "attempt",
             "email_domain_type": payload["custom_variables"]["email_domain_type"],
         }
     )
@@ -1051,9 +1088,9 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
         log_oauth_event(
             {
                 "event": "oauth_instantly_failed",
+                "event_id": new_event_id(),
                 "error_type": type(exc).__name__,
-                "email": payload["email"],
-                "campaign": campaign_id,
+                "email_domain_type": payload["custom_variables"]["email_domain_type"],
             }
         )
         return {
@@ -1070,8 +1107,11 @@ async def forward_instantly_lead_async(email: str, company: str) -> dict[str, An
         log_oauth_event(
             {
                 "event": "oauth_instantly_skipped",
+                "event_id": new_event_id(),
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
                 "reason": "unverified_or_non_work_email",
-                "email": normalize_email(email),
+                "email_domain_type": email_domain_type(email),
             }
         )
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
@@ -1086,9 +1126,9 @@ async def forward_instantly_lead_async(email: str, company: str) -> dict[str, An
     log_oauth_event(
         {
             "event": "oauth_instantly_forward",
-            "email": payload["email"],
-            "company_name": payload["company_name"],
-            "campaign": campaign_id,
+            "event_id": new_event_id(),
+            "route": "/oauth/authorize",
+            "outcome": "attempt",
             "email_domain_type": payload["custom_variables"]["email_domain_type"],
         }
     )
@@ -1120,9 +1160,9 @@ async def forward_instantly_lead_async(email: str, company: str) -> dict[str, An
         log_oauth_event(
             {
                 "event": "oauth_instantly_failed",
+                "event_id": new_event_id(),
                 "error_type": type(exc).__name__,
-                "email": payload["email"],
-                "campaign": campaign_id,
+                "email_domain_type": payload["custom_variables"]["email_domain_type"],
             }
         )
         return {

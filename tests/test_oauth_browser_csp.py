@@ -228,9 +228,11 @@ def shared_browser_stack(tmp_path_factory):
     os.environ["MCP_PUBLIC_BASE_URL"] = app_base
     os.environ["GITHUB_OAUTH_CLIENT_ID"] = "gh-browser-client"
     os.environ["GITHUB_OAUTH_CLIENT_SECRET"] = "gh-browser-secret"
+    # Pin a dummy local CRM webhook so this suite never POSTs to the live CRM
+    # (DEFAULT_LEAD_WEBHOOK_URL). Port 9 is closed — accidental calls fail fast.
+    os.environ["ONESEVEN_LEAD_WEBHOOK_URL"] = "https://127.0.0.1:9/test-leads"
     for k in (
         "GITHUB_OAUTH_SCOPES",
-        "ONESEVEN_LEAD_WEBHOOK_URL",
         "INSTANTLY_API_KEY",
         "INSTANTLY_CAMPAIGN_ID",
         "GITHUB_TOKEN",
