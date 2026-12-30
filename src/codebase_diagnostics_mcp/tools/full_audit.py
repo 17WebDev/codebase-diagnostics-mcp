@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..github_client import GitHubError, validate_owner_repo, validate_ref
 from .audit import audit_codebase_health
 from .debt import assess_technical_debt
 from .diligence import run_tech_due_diligence
@@ -12,6 +13,7 @@ from .stack import inventory_tech_stack
 from ._common import finish_result, safe_tool_error
 
 TOOL = "run_full_codebase_audit"
+INVALID_REPO_PLACEHOLDER = "(invalid-repository)"
 
 MODULE_RUNNERS = (
     ("audit_codebase_health", audit_codebase_health),
@@ -32,11 +34,24 @@ def run_full_codebase_audit(
 ) -> dict:
     """Run all seven diagnostic modules and return an aggregated payload."""
     try:
+        # Never echo rejected owner/repo into summaries or downstream reports.
+        try:
+            safe_owner, safe_repo = validate_owner_repo(owner, repo)
+            display_name = f"{safe_owner}/{safe_repo}"
+        except GitHubError:
+            display_name = INVALID_REPO_PLACEHOLDER
+            safe_owner, safe_repo = owner, repo
+
+        try:
+            safe_ref = validate_ref(ref)
+        except GitHubError:
+            safe_ref = None
+
         modules: dict[str, dict] = {}
         errors: list[str] = []
         finding_total = 0
         for name, runner in MODULE_RUNNERS:
-            result = runner(owner=owner, repo=repo, ref=ref, token=token)
+            result = runner(owner=safe_owner, repo=safe_repo, ref=ref, token=token)
             modules[name] = result
             finding_total += int(result.get("findings_count") or len(result.get("findings") or []))
             for err in result.get("errors") or []:
@@ -60,8 +75,8 @@ def run_full_codebase_audit(
 
         summary = {
             "ok": not errors,
-            "full_name": f"{owner}/{repo}",
-            "ref": ref,
+            "full_name": display_name,
+            "ref": safe_ref,
             "modules_run": list(modules.keys()),
             "findings_total": finding_total,
             "scores": scores,

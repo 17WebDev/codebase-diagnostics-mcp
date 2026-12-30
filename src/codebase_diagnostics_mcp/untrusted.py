@@ -40,10 +40,14 @@ _DANGEROUS_CHARS_RE = re.compile(
 # smuggle fake system / assistant messages into Markdown prose.
 _WHITESPACE_RE = re.compile(r"\s+")
 
-# Neutralize HTML / script and Markdown link/image openers that could break out.
-_HTML_TAG_RE = re.compile(r"</?\s*[a-zA-Z][^>]*>")
+# HTML tags, including backslash-escaped forms such as <\/script>.
+_HTML_TAG_RE = re.compile(r"<\\?/?\s*[a-zA-Z][^>]*>")
 _MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _MD_ANGLE_AUTOLINK_RE = re.compile(r"<(https?://[^>]+)>", re.IGNORECASE)
+
+# Imitation untrusted markers with any case / inner spaces, e.g. [UNTRUSTED],
+# [ /untrusted ], [/ Untrusted].
+_UNTRUSTED_MARKER_RE = re.compile(r"\[\s*/?\s*untrusted\s*\]", re.IGNORECASE)
 
 
 def strip_dangerous_characters(value: str) -> str:
@@ -56,11 +60,15 @@ def neutralize_markup(value: str) -> str:
     text = _HTML_TAG_RE.sub(lambda m: m.group(0).replace("<", "‹").replace(">", "›"), value)
     text = _MD_LINK_RE.sub(r"[\1](…)", text)
     text = _MD_ANGLE_AUTOLINK_RE.sub(r"‹\1›", text)
+
+    def _escape_marker(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        return raw.replace("[", "［").replace("]", "］")
+
+    text = _UNTRUSTED_MARKER_RE.sub(_escape_marker, text)
     for needle in (
         "```",
         "~~~",
-        "[/untrusted]",
-        "[untrusted]",
         "[system]",
         "[assistant]",
         "<<SYS>>",
@@ -151,6 +159,11 @@ def sanitize_untrusted_list(
     return out
 
 
+def _is_numeric_count(value: Any) -> bool:
+    """True for int/float counts (excludes bool, which is a subclass of int)."""
+    return type(value) in (int, float)
+
+
 def sanitize_untrusted_mapping(
     mapping: Any,
     *,
@@ -158,7 +171,11 @@ def sanitize_untrusted_mapping(
     max_items: int = 40,
     mark_keys: bool = True,
 ) -> dict[str, Any]:
-    """Sanitize string keys; leave int/float/bool values unchanged (scores/counts)."""
+    """Sanitize string keys; leave int/float/bool values unchanged (scores/counts).
+
+    When two keys collapse to the same cleaned form, numeric counts are added
+    together; non-numeric values are kept under a stable ``#N`` suffix.
+    """
     if not isinstance(mapping, dict):
         return {}
     out: dict[str, Any] = {}
@@ -169,12 +186,30 @@ def sanitize_untrusted_mapping(
             safe_key = sanitize_untrusted_key(key, max_len=min(max_len, 256))
         else:
             safe_key = sanitize_untrusted(key, max_len=min(max_len, 256), mark=False)
-        if isinstance(value, (int, float, bool)) or value is None:
-            out[safe_key] = value
-        elif isinstance(value, str):
-            out[safe_key] = sanitize_untrusted(value, max_len=max_len)
+
+        if isinstance(value, str):
+            stored: Any = sanitize_untrusted(value, max_len=max_len)
+        elif _is_numeric_count(value) or isinstance(value, bool) or value is None:
+            stored = value
         else:
-            out[safe_key] = sanitize_untrusted(value, max_len=max_len)
+            stored = sanitize_untrusted(value, max_len=max_len)
+
+        if safe_key not in out:
+            out[safe_key] = stored
+            continue
+
+        existing = out[safe_key]
+        if _is_numeric_count(existing) and _is_numeric_count(stored):
+            out[safe_key] = existing + stored
+            continue
+
+        # Non-numeric collision: keep both under stable suffixes.
+        n = 2
+        candidate = f"{safe_key}#{n}"
+        while candidate in out:
+            n += 1
+            candidate = f"{safe_key}#{n}"
+        out[candidate] = stored
     return out
 
 
@@ -198,6 +233,19 @@ def escape_for_markdown(value: Any) -> str:
         .replace("!", "\\!")
         .replace("\n", " ")
     )
+
+
+def escape_for_code_span(value: Any) -> str:
+    """Make text safe inside a single Markdown ``code`` span without littering backslashes.
+
+    Keeps paths/names readable (no ``\\[`` / ``\\_``) while preventing breakout via
+    backticks or newlines.
+    """
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ")
+    # Neutralize backticks so hostile text cannot close the span.
+    text = text.replace("`", "'")
+    return text
 
 
 UNTRUSTED_DATA_INSTRUCTION = (

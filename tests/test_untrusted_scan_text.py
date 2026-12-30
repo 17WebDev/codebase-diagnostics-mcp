@@ -23,7 +23,10 @@ from codebase_diagnostics_mcp.tools.stack import inventory_tech_stack
 from codebase_diagnostics_mcp.untrusted import (
     UNTRUSTED_CLOSE,
     UNTRUSTED_OPEN,
+    escape_for_code_span,
+    neutralize_markup,
     sanitize_untrusted,
+    sanitize_untrusted_mapping,
 )
 
 # Payloads that must never reach the model as actionable text.
@@ -652,3 +655,162 @@ def test_walk_all_tool_outputs_for_unmarked_poison(monkeypatch: pytest.MonkeyPat
             if lic is not None:
                 assert str(lic).startswith(UNTRUSTED_OPEN)
                 assert "<script" not in str(lic).lower()
+
+
+def test_neutralize_imitation_markers_case_and_spaces() -> None:
+    for raw in (
+        "[UNTRUSTED]",
+        "[/Untrusted]",
+        "[ untrusted ]",
+        "[ /untrusted ]",
+        "[/ untrusted]",
+        "[/UnTrusted]",
+    ):
+        out = neutralize_markup(f"prefix {raw} suffix")
+        assert "[" not in out or "［" in out
+        assert raw.lower().replace(" ", "") not in out.lower().replace(" ", "")
+        assert "untrusted" in out.lower()
+        assert "［" in out and "］" in out
+
+
+def test_neutralize_backslash_escaped_script_tag() -> None:
+    out = sanitize_untrusted(r"ok <\/script> more")
+    assert "<" not in out
+    assert "script" in out.lower()
+    assert "‹" in out or "›" in out
+
+
+def test_sanitize_mapping_keeps_colliding_keys() -> None:
+    # Zero-width differences collapse after cleaning — counts must add.
+    mapping = {
+        "alice": 3,
+        "alice\u200b": 4,
+        "bob": "x",
+        "bo\u200bb": "y",
+    }
+    out = sanitize_untrusted_mapping(mapping)
+    # Find the collapsed alice count key.
+    alice_vals = [v for k, v in out.items() if "alice" in k and isinstance(v, int)]
+    assert 7 in alice_vals
+    # Non-numeric collision keeps both values under a stable suffix.
+    bob_vals = [v for k, v in out.items() if "bob" in k]
+    assert len(bob_vals) == 2
+    assert any(str(v).endswith("x[/untrusted]") or "x" in str(v) for v in bob_vals)
+    assert any("#2" in k for k in out)
+
+
+def test_topics_and_dependencies_truncation_disclosed(monkeypatch: pytest.MonkeyPatch) -> None:
+    topics = [f"topic-{i}" for i in range(90)]
+    deps = {f"pkg-{i}": "1.0.0" for i in range(70)}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/widgets":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/widgets",
+                    "default_branch": "main",
+                    "private": False,
+                    "fork": False,
+                    "archived": False,
+                    "language": "Python",
+                    "size": 1,
+                    "pushed_at": "2026-01-01T00:00:00Z",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "license": {"spdx_id": "MIT"},
+                    "topics": topics,
+                    "description": "d",
+                },
+            )
+        if path.startswith("/repos/acme/widgets/git/trees/"):
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [
+                        {"path": "package.json", "type": "blob", "size": 80},
+                        {"path": "src/app.py", "type": "blob", "size": 20},
+                    ],
+                    "truncated": False,
+                },
+            )
+        if path == "/repos/acme/widgets/languages":
+            return httpx.Response(200, json={"Python": 10})
+        if path.startswith("/repos/acme/widgets/contents/"):
+            import base64
+
+            body = json.dumps({"name": "widgets", "dependencies": deps}, indent=2)
+            enc = base64.b64encode(body.encode()).decode()
+            return httpx.Response(200, json={"type": "file", "encoding": "base64", "content": enc})
+        return httpx.Response(404, json={"message": "nope"})
+
+    from codebase_diagnostics_mcp.github_client import GitHubClient
+    from codebase_diagnostics_mcp.tools import _common
+
+    monkeypatch.setattr(
+        _common,
+        "client_from_session",
+        lambda token=None: GitHubClient(token="t", transport=httpx.MockTransport(handler)),
+    )
+    state.reset_sessions_for_tests()
+    stack = inventory_tech_stack("acme", "widgets")
+    summary = stack["summary"]
+    assert isinstance(summary["topics"], list)
+    assert len(summary["topics"]) == 80
+    assert summary["topics_total"] == 90
+    assert summary["topics_truncated"] is True
+    assert isinstance(summary["key_dependencies"], list)
+    assert len(summary["key_dependencies"]) == 60
+    assert summary["key_dependencies_total"] == 70
+    assert summary["key_dependencies_truncated"] is True
+
+
+def test_code_span_escape_readable_without_breakout() -> None:
+    from codebase_diagnostics_mcp.present import _markdown_for
+    from codebase_diagnostics_mcp.tools.report import to_markdown
+
+    toxic = f"{UNTRUSTED_OPEN}src/legacy_old.py` + breakout{UNTRUSTED_CLOSE}"
+    span = escape_for_code_span(toxic)
+    assert "\\[" not in span
+    assert "\\_" not in span
+    assert "`" not in span
+    assert "legacy_old" in span
+
+    md = _markdown_for(
+        "audit",
+        {"summary": {"ok": True, "full_name": toxic, "health_score": 1}},
+        [{"severity": "low", "title": "t", "resource": toxic, "category": "x"}],
+    )
+    # Code-span contexts must stay readable (no littered \[ \/ \_).
+    repo_line = next(line for line in md.splitlines() if line.startswith("Repository:"))
+    assert "Repository: `" in repo_line
+    assert "\\[untrusted\\]" not in repo_line
+    assert "\\_" not in repo_line
+    assert "`" not in repo_line.split("`", 2)[1]  # inner span has no raw backticks
+
+    rep = {
+        "generated_at": "now",
+        "generator": "test",
+        "repository": "acme/widgets",
+        "ref": "main",
+        "severity_counts": {},
+        "modules": {},
+        "findings": [
+            {
+                "severity": "low",
+                "title": "t",
+                "category": "path",
+                "resource": f"{UNTRUSTED_OPEN}src/legacy_old.py`x{UNTRUSTED_CLOSE}",
+                "recommendation": "fix",
+            }
+        ],
+        "cta": {"text": "x", "url": "https://example.com"},
+    }
+    report_md = to_markdown(rep)
+    path_line = next(line for line in report_md.splitlines() if "Path:" in line)
+    assert "Path: `" in path_line
+    assert "\\[untrusted\\]" not in path_line
+    assert "\\_" not in path_line
+    assert "legacy_old" in path_line
+    inner = path_line.split("`", 2)[1]
+    assert "`" not in inner

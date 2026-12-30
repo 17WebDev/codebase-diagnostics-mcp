@@ -200,6 +200,14 @@ _EXTERNAL_LIST_KEYS = frozenset(
     }
 )
 
+# Cap for external lists; truncation is disclosed via *_total / *_truncated.
+_EXTERNAL_LIST_MAX_ITEMS = {
+    "topics": 80,
+    "key_dependencies": 60,
+    "manifests": 80,
+    "test_directories": 80,
+}
+
 # Server-owned labels / structure — never wrap these.
 _PASS_THROUGH_KEYS = frozenset(
     {
@@ -223,6 +231,14 @@ _PASS_THROUGH_KEYS = frozenset(
         "databases",
         "cloud_infra",
         "frameworks_detected",
+        "topics_total",
+        "topics_truncated",
+        "key_dependencies_total",
+        "key_dependencies_truncated",
+        "manifests_total",
+        "manifests_truncated",
+        "test_directories_total",
+        "test_directories_truncated",
     }
 )
 
@@ -253,11 +269,20 @@ def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
             out[key] = nested
             continue
         if key in _EXTERNAL_STRING_KEYS:
-            out[key] = sanitize_untrusted(value) if value is not None else value
+            # Server-owned placeholders are not GitHub text — leave unmarked.
+            if value == "(invalid-repository)":
+                out[key] = value
+            else:
+                out[key] = sanitize_untrusted(value) if value is not None else value
             continue
         if key in _EXTERNAL_LIST_KEYS:
             if isinstance(value, list):
-                out[key] = sanitize_untrusted_list(value)
+                max_items = _EXTERNAL_LIST_MAX_ITEMS.get(key, 80)
+                out[key] = sanitize_untrusted_list(value, max_items=max_items)
+                # Disclose silent caps without changing the list field type.
+                if len(value) > max_items:
+                    out[f"{key}_total"] = len(value)
+                    out[f"{key}_truncated"] = True
             else:
                 out[key] = value
             continue

@@ -82,7 +82,15 @@ INFRA_PATH_HINTS = (
 )
 
 OWNER_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
-OWNER_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$|^[A-Za-z0-9_]$")
+# Repo names: letters, digits, '.', '-', '_' — leading '.' and trailing '-' / '.' / '_' OK.
+# Still reject standalone '.' / '..' in is_valid_repo_name.
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# Owners follow GitHub user/org rules: alnum + single hyphens; no leading/trailing hyphen.
+OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+# Back-compat alias used by older call sites / tests.
+OWNER_REPO_NAME_RE = REPO_NAME_RE
+REPO_NAME_MAX_LEN = 100
+OWNER_NAME_MAX_LEN = 39
 # Git refs: branch / tag / sha — no control chars or path traversal segments.
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
 
@@ -102,30 +110,124 @@ def _safe_error_fragment(value: str, *, max_len: int = 64) -> str:
     return sanitize_untrusted(value, max_len=max_len, mark=False) or "(redacted)"
 
 
-def is_valid_owner_or_repo_name(name: str) -> bool:
-    """True for a single GitHub owner or repo name; rejects ``.``, ``..``, whitespace."""
-    # Do not strip-to-fix: leading/trailing/embedded whitespace (incl. newlines)
-    # must be a clean refusal, never passed through to httpx.
+def _name_has_forbidden_chars(text: str) -> bool:
+    """True when name has slash, whitespace, controls, or other hidden characters."""
+    if "/" in text or "\\" in text:
+        return True
+    if any(ch.isspace() for ch in text):
+        return True
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return True
+    # Zero-width / bidi / soft-hyphen / BOM — never valid in GitHub names.
+    if any(
+        ch in text
+        for ch in (
+            "\u00ad",
+            "\u200b",
+            "\u200c",
+            "\u200d",
+            "\u200e",
+            "\u200f",
+            "\u202a",
+            "\u202b",
+            "\u202c",
+            "\u202d",
+            "\u202e",
+            "\u2060",
+            "\ufeff",
+        )
+    ):
+        return True
+    return False
+
+
+def is_valid_repo_name(name: str) -> bool:
+    """True for a GitHub repository name (allows ``.github``, trailing ``-`` / ``.``)."""
     text = "" if name is None else str(name)
-    if not text or text != text.strip():
+    if not text or len(text) > REPO_NAME_MAX_LEN:
+        return False
+    # Do not strip-to-fix: leading/trailing/embedded whitespace must refuse.
+    if text != text.strip():
         return False
     if text in {".", ".."}:
         return False
-    if "/" in text or "\\" in text:
+    if _name_has_forbidden_chars(text):
         return False
-    if any(ch.isspace() for ch in text):
+    return bool(REPO_NAME_RE.match(text))
+
+
+def is_valid_owner_name(name: str) -> bool:
+    """True for a GitHub user/org login (stricter than repo names)."""
+    text = "" if name is None else str(name)
+    if not text or len(text) > OWNER_NAME_MAX_LEN:
         return False
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if text != text.strip():
         return False
-    return bool(OWNER_REPO_NAME_RE.match(text))
+    if text in {".", ".."}:
+        return False
+    if _name_has_forbidden_chars(text):
+        return False
+    return bool(OWNER_NAME_RE.match(text))
+
+
+def is_valid_owner_or_repo_name(name: str) -> bool:
+    """True when ``name`` is valid as either an owner or a repository name."""
+    return is_valid_owner_name(name) or is_valid_repo_name(name)
 
 
 def validate_owner_repo(owner: str, repo: str) -> tuple[str, str]:
     owner_s = "" if owner is None else str(owner)
     repo_s = "" if repo is None else str(repo)
-    if not is_valid_owner_or_repo_name(owner_s) or not is_valid_owner_or_repo_name(repo_s):
+    if not is_valid_owner_name(owner_s) or not is_valid_repo_name(repo_s):
         raise GitHubError("Invalid repository owner or name. Expected owner/repo.")
     return owner_s, repo_s
+
+
+def _encode_path_segment(segment: str) -> str:
+    """Percent-encode one path segment, including ``.`` (quote leaves dots bare).
+
+    Encoding dots ensures ``..`` / ``.`` cannot traverse when an HTTP stack
+    normalizes the request path.
+    """
+    return quote(str(segment), safe="").replace(".", "%2E")
+
+
+def repo_api_path(owner: str, repo: str, *parts: str) -> str:
+    """Build a ``/repos/{owner}/{repo}/…`` path with each segment URL-encoded.
+
+    Each ``parts`` value is a single segment (``/`` becomes ``%2F``). Encoding
+    dots blocks ``..`` traversal if an HTTP stack normalizes the path.
+    """
+    segments = ["/repos", _encode_path_segment(owner), _encode_path_segment(repo)]
+    for part in parts:
+        if part is None or part == "":
+            continue
+        segments.append(_encode_path_segment(part))
+    return "/".join(segments)
+
+
+def contents_api_path(owner: str, repo: str, path: str) -> str:
+    """Build ``/repos/{owner}/{repo}/contents/{path}`` with per-segment encoding."""
+    base = repo_api_path(owner, repo, "contents")
+    pieces = [_encode_path_segment(p) for p in str(path).split("/") if p != ""]
+    if not pieces:
+        return base
+    return base + "/" + "/".join(pieces)
+
+
+def validate_repo_file_path(path: str) -> str:
+    """Validate a repository-relative file path; reject traversal segments."""
+    text = "" if path is None else str(path)
+    if not text or text != text.strip():
+        raise GitHubError("Invalid file path.")
+    if text.startswith("/") or text.startswith("\\"):
+        raise GitHubError("Invalid file path.")
+    parts = text.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise GitHubError("Invalid file path.")
+    if any(_name_has_forbidden_chars(p) for p in parts if p):
+        raise GitHubError("Invalid file path.")
+    return text
 
 
 def validate_ref(ref: str | None, *, required: bool = False) -> str | None:
@@ -257,11 +359,11 @@ class GitHubClient:
 
     def get_repo(self, owner: str, repo: str) -> dict[str, Any]:
         owner, repo = validate_owner_repo(owner, repo)
-        return self.get(f"/repos/{owner}/{repo}")
+        return self.get(repo_api_path(owner, repo))
 
     def list_languages(self, owner: str, repo: str) -> dict[str, int]:
         owner, repo = validate_owner_repo(owner, repo)
-        data = self.get(f"/repos/{owner}/{repo}/languages") or {}
+        data = self.get(repo_api_path(owner, repo, "languages")) or {}
         return {str(k): int(v) for k, v in data.items()}
 
     def list_tree(self, owner: str, repo: str, *, ref: str | None = None, recursive: bool = True) -> list[dict[str, Any]]:
@@ -275,15 +377,16 @@ class GitHubClient:
                 sha = None
         sha = sha or "HEAD"
         params = {"recursive": "1"} if recursive else None
-        data = self.get(f"/repos/{owner}/{repo}/git/trees/{quote(str(sha), safe='')}", params=params) or {}
+        data = self.get(repo_api_path(owner, repo, "git", "trees", str(sha)), params=params) or {}
         tree = data.get("tree") or []
         return [t for t in tree if isinstance(t, dict)]
 
     def get_file_content(self, owner: str, repo: str, path: str, *, ref: str | None = None) -> str:
         owner, repo = validate_owner_repo(owner, repo)
+        path = validate_repo_file_path(path)
         ref = validate_ref(ref)
         params = {"ref": ref} if ref else None
-        data = self.get(f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}", params=params)
+        data = self.get(contents_api_path(owner, repo, path), params=params)
         if not isinstance(data, dict):
             raise GitHubError("Unexpected contents response for path.")
         if data.get("type") != "file":
@@ -313,7 +416,7 @@ class GitHubClient:
         page = 1
         while page <= max_pages:
             params["page"] = page
-            batch = self.get(f"/repos/{owner}/{repo}/commits", params=params) or []
+            batch = self.get(repo_api_path(owner, repo, "commits"), params=params) or []
             if not isinstance(batch, list) or not batch:
                 break
             out.extend(batch)
@@ -337,7 +440,7 @@ class GitHubClient:
         page = 1
         while page <= max_pages:
             params["page"] = page
-            batch = self.get(f"/repos/{owner}/{repo}/pulls", params=params) or []
+            batch = self.get(repo_api_path(owner, repo, "pulls"), params=params) or []
             if not isinstance(batch, list) or not batch:
                 break
             out.extend(batch)
@@ -348,18 +451,27 @@ class GitHubClient:
 
     def list_contributors(self, owner: str, repo: str, *, per_page: int = 100) -> list[dict[str, Any]]:
         owner, repo = validate_owner_repo(owner, repo)
-        data = self.get(f"/repos/{owner}/{repo}/contributors", params={"per_page": min(100, per_page), "anon": "true"}) or []
+        data = self.get(
+            repo_api_path(owner, repo, "contributors"),
+            params={"per_page": min(100, per_page), "anon": "true"},
+        ) or []
         return data if isinstance(data, list) else []
 
     def list_workflows(self, owner: str, repo: str) -> list[dict[str, Any]]:
         owner, repo = validate_owner_repo(owner, repo)
-        data = self.get(f"/repos/{owner}/{repo}/actions/workflows", params={"per_page": 100}) or {}
+        data = self.get(
+            repo_api_path(owner, repo, "actions", "workflows"),
+            params={"per_page": 100},
+        ) or {}
         workflows = data.get("workflows") if isinstance(data, dict) else None
         return workflows if isinstance(workflows, list) else []
 
     def list_releases(self, owner: str, repo: str, *, per_page: int = 30) -> list[dict[str, Any]]:
         owner, repo = validate_owner_repo(owner, repo)
-        data = self.get(f"/repos/{owner}/{repo}/releases", params={"per_page": min(100, per_page)}) or []
+        data = self.get(
+            repo_api_path(owner, repo, "releases"),
+            params={"per_page": min(100, per_page)},
+        ) or []
         return data if isinstance(data, list) else []
 
     def list_dependency_manifests(self, tree: list[dict[str, Any]]) -> list[str]:

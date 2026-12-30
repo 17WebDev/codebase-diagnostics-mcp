@@ -85,7 +85,9 @@ def inventory_tech_stack(
                         if dep:
                             key_deps.append(dep)
 
-        key_deps = sorted({d for d in key_deps if d})[:60]
+        key_deps_all = sorted({d for d in key_deps if d})
+        key_deps_total = len(key_deps_all)
+        key_deps = key_deps_all[:60]
 
         if not languages:
             findings.append(
@@ -121,6 +123,8 @@ def inventory_tech_stack(
                 )
             )
 
+        topics = list(meta.get("topics") or [])
+        manifests_capped = manifests[:80]
         summary = {
             "ok": True,
             "full_name": meta.get("full_name") or f"{owner}/{repo}",
@@ -129,10 +133,19 @@ def inventory_tech_stack(
             "frameworks": detected["frameworks"],
             "databases": detected["databases"],
             "cloud_infra": detected["cloud_infra"],
-            "manifests": manifests[:80],
+            "manifests": manifests_capped,
             "key_dependencies": key_deps,
-            "topics": meta.get("topics") or [],
+            "topics": topics,
         }
+        if key_deps_total > len(key_deps):
+            summary["key_dependencies_total"] = key_deps_total
+            summary["key_dependencies_truncated"] = True
+        if len(manifests) > len(manifests_capped):
+            summary["manifests_total"] = len(manifests)
+            summary["manifests_truncated"] = True
+        if len(topics) > 80:
+            summary["topics_total"] = len(topics)
+            summary["topics_truncated"] = True
         return finish_result(TOOL, summary, findings)
     except Exception as exc:  # noqa: BLE001
         return safe_tool_error(TOOL, exc)
