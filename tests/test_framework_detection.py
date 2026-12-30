@@ -369,6 +369,95 @@ def test_dockerfile_ignores_comments_echo_and_name_prefixes() -> None:
     assert "django-filter" in names
 
 
+def test_dockerfile_tolerant_forms_main_parity() -> None:
+    """Seventeen Dockerfile shapes main detects that a strict parser missed."""
+    cases: list[tuple[str, str]] = [
+        ('FROM node:20\nRUN ["sh", "-c", "npm install express"]\n', "express"),
+        (
+            'FROM node:20\nRUN ["/bin/bash", "-lc", "cd /app && npm install express@4"]\n',
+            "express",
+        ),
+        (
+            "FROM node:20\nRUN --mount=type=cache,target=/root/.npm npm install express@4\n",
+            "express",
+        ),
+        (
+            'FROM node:20\nRUN --mount=type=cache,target=/root/.npm ["npm", "install", "express"]\n',
+            "express",
+        ),
+        ("FROM node:20\nRUN <<EOF\nnpm install express@4\nEOF\n", "express"),
+        ("FROM node:20\nRUN <<'EOF'\nset -e\npip install flask==3\nEOF\n", "flask"),
+        ("# escape=`\nFROM node:20\nRUN npm install `\n    express@4\n", "express"),
+        ("FROM node:20\nRUN NODE_ENV=production npm install express@4\n", "express"),
+        ("FROM node:20\nRUN sudo npm install -g express@4\n", "express"),
+        ("FROM node:20\nRUN cd /app; npm install express@4\n", "express"),
+        ("FROM node:20\nRUN npm install express; npm cache clean\n", "express"),
+        ("FROM node:20\nRUN npm ci || npm install express@4\n", "express"),
+        ("FROM node:20\nRUN /usr/local/bin/npm install express@4\n", "express"),
+        ("FROM node:20\nRUN python3 -m pip install django==4\n", "django"),
+        ("FROM node:20\nRUN pip --disable-pip-version-check install django\n", "django"),
+        (
+            'FROM node:20\nCMD ["sh", "-c", "npm install express && npm start"]\n',
+            "express",
+        ),
+        ("FROM node:20\nONBUILD RUN npm install express@4\n", "express"),
+    ]
+    for docker, framework in cases:
+        result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+        assert framework in result["frameworks"], docker
+
+
+def test_dockerfile_mount_multiline_env_sudo_sh_c_combo() -> None:
+    docker = (
+        "FROM node:20\n"
+        "RUN --mount=type=cache,target=/root/.npm \\\n"
+        "    NODE_ENV=production sudo sh -c \"npm install express@4\"\n"
+    )
+    assert (
+        "express"
+        in _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})["frameworks"]
+    )
+
+
+def test_dockerfile_avoids_echo_and_prefix_false_detections() -> None:
+    for docker in (
+        "FROM node:20\nRUN npm install lodash; echo express\n",
+        "FROM node:20\nRUN npm install lodash || echo express\n",
+        "FROM node:20\nRUN npm install --prefix express lodash\n",
+    ):
+        result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+        assert "express" not in result["frameworks"], docker
+    # --prefix value skipped; lodash still counted as a dep name.
+    names = extract_dependency_names(
+        "Dockerfile", "FROM node:20\nRUN npm install --prefix express lodash\n"
+    )
+    assert "lodash" in names
+    assert "express" not in names
+
+
+def test_dockerfile_parser_linear_time_on_long_whitespace() -> None:
+    import time
+
+    # Blocker: quadratic scan on huge whitespace after install verb.
+    docker = "FROM node:20\nRUN npm install lodash" + (" " * 100_000) + "x\n"
+    start = time.perf_counter()
+    names = extract_dependency_names("Dockerfile", docker)
+    elapsed = time.perf_counter() - start
+    assert "lodash" in names
+    assert elapsed < 1.0, f"Dockerfile parse too slow: {elapsed:.3f}s"
+
+    # Other large / awkward inputs must not hang or raise.
+    for awkward in (
+        "FROM node:20\nRUN npm install " + ('"lodash" ' * 5000) + "\n",
+        "FROM node:20\nRUN npm install lodash \\\n" + ("    \\\n" * 2000) + " express\n",
+        "FROM node:20\nRUN npm install lodash; " + ("true; " * 5000) + "npm install express\n",
+        "FROM node:20\nRUN <<EOF\nnpm install express\n",  # unclosed heredoc
+    ):
+        start = time.perf_counter()
+        extract_dependency_names("Dockerfile", awkward)
+        assert time.perf_counter() - start < 1.0
+
+
 def test_express_not_from_lockfile_alone_without_package_json_decl() -> None:
     """Express in package-lock only is intentional non-detection (may be transitive)."""
     lock = json.dumps(

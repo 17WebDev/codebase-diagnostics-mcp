@@ -637,207 +637,519 @@ def _npm_package_token_name(token: str) -> str | None:
     return t.lower()
 
 
-# Shell-form install verbs → how to parse subsequent package tokens.
-_DOCKER_SHELL_INSTALL_RE = re.compile(
-    r"(?:"
-    r"pip(?:3)?\s+install|python\s+-m\s+pip\s+install|uv\s+pip\s+install|uv\s+add|"
-    r"poetry\s+add|"
-    r"npm\s+install|npm\s+i\b|yarn\s+add|pnpm\s+add|bun\s+add|bun\s+install"
-    r")\s+(.+)$",
-    re.IGNORECASE,
+# --- Dockerfile dependency extraction (linear-time, tolerant) -----------------
+
+_DOCKER_NPM_EXES = frozenset({"npm", "yarn", "pnpm", "bun"})
+_DOCKER_PIP_EXES = frozenset({"pip", "pip3", "poetry", "uv"})
+_DOCKER_SHELL_EXES = frozenset({"sh", "bash", "dash", "zsh", "ash"})
+# Flags whose next argv token is a value, not a package name.
+_DOCKER_VALUE_FLAGS = frozenset(
+    {
+        "--prefix",
+        "--userconfig",
+        "--globalconfig",
+        "--cache",
+        "--tmp",
+        "--user",
+        "--target",
+        "--root",
+        "--src",
+        "--requirement",
+        "--constraint",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "-r",
+        "-c",
+        "-t",
+        "-e",  # pip editable path/url — treat next as non-framework token
+    }
 )
-_DOCKER_NPM_LIKE = frozenset({"npm", "yarn", "pnpm", "bun"})
 
 
-def _dockerfile_logical_lines(text: str) -> list[str]:
-    """Join backslash-continued Dockerfile lines; tolerate CRLF and trailing ``\\``.
+def _dockerfile_escape_char(text: str) -> str:
+    """Return the continuation escape character (default ``\\``, or from ``# escape=``)."""
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            return "\\"
+        # Parser directive must appear before any non-comment instruction.
+        lower = stripped.lower()
+        if lower.startswith("# escape="):
+            val = stripped.split("=", 1)[1].strip()
+            # Only unwrap matching quotes; do not strip backtick when it *is* the value.
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                val = val[1:-1]
+            return val[:1] if val else "\\"
+        if lower.startswith("# syntax="):
+            continue
+        # Other comments before instructions are fine; keep scanning for escape=.
+    return "\\"
 
-    Blank lines and full-line ``#`` comments between continued segments are
-    skipped so multi-line ``RUN`` installs still parse. Comment-only lines that
-    are not part of a continuation are dropped (so ``# RUN npm install`` is
-    ignored). A dangling backslash at EOF does not raise.
+
+def _dockerfile_strip_inline_comment(line: str) -> str:
+    """Remove an unquoted trailing ``# ...`` comment in linear time."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            # Treat as comment when at start or preceded by whitespace.
+            if i == 0 or line[i - 1] in " \t":
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _dockerfile_peel_leading_flags(body: str) -> str:
+    """Remove leading ``--flag`` / ``--mount=…`` tokens without disturbing JSON ``[``."""
+    text = (body or "").lstrip()
+    while text.startswith("--"):
+        in_single = False
+        in_double = False
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch in " \t\n\r" or ch == "[":
+                    break
+            i += 1
+        text = text[i:].lstrip()
+    return text
+
+
+def _dockerfile_instruction_bodies(text: str) -> list[str]:
+    """Yield shell/JSON bodies for RUN / CMD / ENTRYPOINT / ONBUILD RUN.
+
+    Joins continuation lines (backslash or ``# escape=`` char), drops comment
+    lines, supports heredocs, and never raises on malformed input.
     """
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    logical: list[str] = []
-    buf: list[str] = []
-    continuing = False
-    for line in normalized.split("\n"):
+    escape = _dockerfile_escape_char(normalized)
+    raw_lines = normalized.split("\n")
+    bodies: list[str] = []
+    i = 0
+    n = len(raw_lines)
+
+    def _is_comment_or_blank(s: str) -> bool:
+        t = s.strip()
+        return (not t) or t.startswith("#")
+
+    while i < n:
+        line = raw_lines[i]
         stripped = line.strip()
-        if continuing and (not stripped or stripped.startswith("#")):
+        if _is_comment_or_blank(stripped):
+            i += 1
             continue
-        if not continuing and stripped.startswith("#"):
+
+        # Join physical continuations (escape at EOL); skip blank/comment between.
+        physical = [_dockerfile_strip_inline_comment(line)]
+        while physical[-1].endswith(escape):
+            physical[-1] = physical[-1][: -len(escape)].rstrip()
+            i += 1
+            while i < n and _is_comment_or_blank(raw_lines[i]):
+                i += 1
+            if i >= n:
+                break
+            physical.append(_dockerfile_strip_inline_comment(raw_lines[i]))
+        joined = " ".join(p for p in physical if p)
+        i += 1
+
+        parts = joined.split(None, 1)
+        if not parts:
             continue
-        # Inline `#` comments on shell-form lines (best-effort; not inside quotes).
-        code = re.sub(r"\s+#.*$", "", line).rstrip()
-        if code.endswith("\\"):
-            buf.append(code[:-1].rstrip())
-            continuing = True
+        keyword = parts[0].upper()
+        rest = parts[1] if len(parts) > 1 else ""
+
+        if keyword == "ONBUILD":
+            sub = rest.split(None, 1)
+            if not sub or sub[0].upper() != "RUN":
+                continue
+            keyword = "RUN"
+            rest = sub[1] if len(sub) > 1 else ""
+
+        if keyword not in {"RUN", "CMD", "ENTRYPOINT"}:
             continue
-        if continuing:
-            buf.append(code)
-            logical.append(" ".join(p for p in buf if p))
-            buf = []
-            continuing = False
-        else:
-            if code.strip():
-                logical.append(code)
+
+        # Peel --mount / other RUN flags before detecting heredoc or command.
+        rest_peeled = _dockerfile_peel_leading_flags(rest)
+        heredoc_token = rest_peeled.lstrip()
+        if heredoc_token.startswith("<<"):
+            marker = heredoc_token[2:].strip()
+            if marker.startswith("-"):
+                marker = marker[1:].lstrip()
+            # Delimiter is the first token; ignore anything after on the same line.
+            delim = marker.split(None, 1)[0].strip("'\"") if marker else ""
+            body_lines: list[str] = []
+            while i < n:
+                hl = raw_lines[i]
+                i += 1
+                if delim and (hl.rstrip("\n\r") == delim or hl.strip() == delim):
+                    break
+                body_lines.append(hl)
+            bodies.append("\n".join(body_lines))
+            continue
+
+        bodies.append(rest)
+
+    return bodies
+
+
+def _dockerfile_tokenize_shell(text: str) -> list[str]:
+    """Split into argv-like tokens respecting single/double quotes (linear)."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text or "")
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in " \t\n\r":
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
     if buf:
-        logical.append(" ".join(p for p in buf if p))
-    return logical
+        tokens.append("".join(buf))
+    return tokens
 
 
-def _dockerfile_tokens_from_shell_tail(tail: str, *, kind: str) -> set[str]:
-    names: set[str] = set()
-    for token in tail.split():
-        if token.startswith("-"):
-            continue
-        if kind == "npm":
-            name = _npm_package_token_name(token)
-        else:
-            name = _pep508_name(token)
-        if name:
-            names.add(name)
-    return names
-
-
-def _split_dockerfile_shell_and(command: str) -> list[str]:
-    """Split on ``&&`` outside quotes so echoed install text is not treated as a command."""
+def _dockerfile_split_commands(text: str) -> list[str]:
+    """Split on ``&&`` ``||`` ``;`` ``|`` and newlines outside quotes (linear)."""
     parts: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
     i = 0
-    text = command or ""
-    while i < len(text):
+    n = len(text or "")
+    while i < n:
         ch = text[i]
-        if ch == "'" and not in_double:
-            in_single = not in_single
+        if in_single:
             buf.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
             buf.append(ch)
-        elif (
-            ch == "&"
-            and not in_single
-            and not in_double
-            and i + 1 < len(text)
-            and text[i + 1] == "&"
-        ):
+            if ch == '"':
+                in_double = False
+            elif ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\n":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if ch == ";" or ch == "|":
+            # Treat | and ; as separators (pipeline / sequence).
+            if ch == "|" and i + 1 < n and text[i + 1] == "|":
+                parts.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and text[i + 1] == "&":
             parts.append("".join(buf))
             buf = []
             i += 2
             continue
-        else:
-            buf.append(ch)
+        buf.append(ch)
         i += 1
     parts.append("".join(buf))
-    return parts
+    return [p.strip() for p in parts if p.strip()]
 
 
-def _dockerfile_names_from_shell_command(command: str) -> set[str]:
-    """Parse one shell segment (after ``RUN`` / ``&&``) for install package names."""
+def _dockerfile_exe_basename(token: str) -> str:
+    t = (token or "").strip().strip("\"'")
+    if "/" in t:
+        t = t.rsplit("/", 1)[-1]
+    return t.lower()
+
+
+def _dockerfile_collect_pkg_args(tokens: list[str], *, kind: str) -> set[str]:
+    """Collect exact package names after an install verb; skip flags/values."""
     names: set[str] = set()
-    text = (command or "").strip()
-    if not text:
-        return names
-    # Ignore echo/printf noise that merely mentions install strings.
-    first = text.split(None, 1)[0].lower() if text.split() else ""
-    if first in {"echo", "printf"}:
-        return names
-    # Require the install verb at the start of the segment (not inside a string).
-    match = _DOCKER_SHELL_INSTALL_RE.match(text)
-    if not match:
-        return names
-    matched = match.group(0).lower()
-    kind = "npm" if any(k in matched for k in ("npm", "yarn", "pnpm", "bun")) else "pep508"
-    return _dockerfile_tokens_from_shell_tail(match.group(1), kind=kind)
-
-
-def _dockerfile_names_from_json_exec(argv: list[str]) -> set[str]:
-    """Parse ``RUN ["npm","install","express@4"]``-style argv lists."""
-    names: set[str] = set()
-    if len(argv) < 2:
-        return names
-    tokens = [a for a in argv if isinstance(a, str)]
-    if len(tokens) < 2:
-        return names
-    exe = tokens[0].rsplit("/", 1)[-1].lower()
-
-    if exe in _DOCKER_NPM_LIKE:
-        rest = tokens[1:]
-        while rest and rest[0].startswith("-"):
-            rest = rest[1:]
-        if not rest:
-            return names
-        sub = rest[0].lower()
-        if exe == "npm" and sub in {"install", "i"}:
-            pkgs = rest[1:]
-        elif exe in {"yarn", "pnpm"} and sub == "add":
-            pkgs = rest[1:]
-        elif exe == "bun" and sub in {"add", "install"}:
-            pkgs = rest[1:]
-        else:
-            return names
-        for token in pkgs:
-            if token.startswith("-"):
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("-"):
+            flag = t.split("=", 1)[0]
+            if "=" in t:
+                i += 1
                 continue
-            name = _npm_package_token_name(token)
-            if name:
-                names.add(name)
-        return names
-
-    # python -m pip install … / pip install … / poetry add … / uv pip install|uv add …
-    if exe == "python" and len(tokens) >= 3 and tokens[1] == "-m":
-        tokens = tokens[2:]
-        exe = tokens[0].rsplit("/", 1)[-1].lower() if tokens else ""
-    if exe == "uv" and len(tokens) >= 2 and tokens[1].lower() == "pip":
-        tokens = [tokens[0], *tokens[2:]]
-    if exe not in {"pip", "pip3", "poetry", "uv"} or len(tokens) < 2:
-        return names
-    sub = tokens[1].lower()
-    if sub not in {"install", "add"}:
-        return names
-    for token in tokens[2:]:
-        if token.startswith("-"):
+            if flag in _DOCKER_VALUE_FLAGS:
+                i += 2
+                continue
+            i += 1
             continue
-        name = _pep508_name(token)
+        if kind == "npm":
+            name = _npm_package_token_name(t)
+        else:
+            name = _pep508_name(t)
         if name:
             names.add(name)
+        i += 1
     return names
 
 
-def _package_names_from_dockerfile(text: str) -> set[str]:
-    """Extract package names from Dockerfile install commands.
+def _dockerfile_names_from_argv(argv: list[str]) -> set[str]:
+    """Find package-manager install verbs in an argv list and collect packages."""
+    names: set[str] = set()
+    if not argv:
+        return names
+    tokens = [a for a in argv if isinstance(a, str) and a != ""]
+    i = 0
+    n = len(tokens)
 
-    Supports single-line and backslash-continued ``RUN`` installs (including
-    blank/comment lines between continuations and CRLF), chained ``&&``
-    segments, and JSON exec form. Commented-out commands and echo/label text
-    are ignored. Malformed JSON exec and a trailing ``\\`` at EOF never raise.
+    while i < n:
+        raw = tokens[i]
+        exe = _dockerfile_exe_basename(raw)
+
+        # Skip sudo / env assignments / bare flags at this position.
+        if exe == "sudo":
+            i += 1
+            continue
+        if "=" in raw and not raw.startswith("-") and exe not in (
+            _DOCKER_NPM_EXES | _DOCKER_PIP_EXES | {"python", "python3", "pip", "pip3"}
+        ):
+            # KEY=value environment assignment.
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+                i += 1
+                continue
+        if raw.startswith("-") and exe not in _DOCKER_NPM_EXES:
+            # Could be python -m … handled below; otherwise skip lone flags later.
+            pass
+
+        # sh/bash -c / -lc 'script'
+        if exe in _DOCKER_SHELL_EXES:
+            j = i + 1
+            script: str | None = None
+            while j < n:
+                opt = tokens[j]
+                if opt in {"-c", "-lc", "-c"} or opt.startswith("-") and "c" in opt.lstrip("-"):
+                    # -c / -lc / -ec etc. — next token is the script when present.
+                    if opt in {"-c", "-lc"} or (
+                        opt.startswith("-") and not opt.startswith("--") and "c" in opt
+                    ):
+                        if j + 1 < n:
+                            script = tokens[j + 1]
+                        break
+                if opt.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if script is not None:
+                names |= _dockerfile_names_from_shell_script(script)
+            return names
+
+        # python[3] -m pip install …
+        if exe in {"python", "python3"}:
+            if i + 3 < n and tokens[i + 1] == "-m" and _dockerfile_exe_basename(tokens[i + 2]) in {
+                "pip",
+                "pip3",
+            }:
+                rest = tokens[i + 3 :]
+                # flags then install
+                k = 0
+                while k < len(rest) and rest[k].startswith("-"):
+                    flag = rest[k].split("=", 1)[0]
+                    if "=" in rest[k]:
+                        k += 1
+                    elif flag in _DOCKER_VALUE_FLAGS:
+                        k += 2
+                    else:
+                        k += 1
+                if k < len(rest) and rest[k].lower() == "install":
+                    names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="pep508")
+            return names
+
+        # npm / yarn / pnpm / bun
+        if exe in _DOCKER_NPM_EXES:
+            rest = tokens[i + 1 :]
+            k = 0
+            while k < len(rest) and rest[k].startswith("-"):
+                flag = rest[k].split("=", 1)[0]
+                if "=" in rest[k]:
+                    k += 1
+                elif flag in _DOCKER_VALUE_FLAGS:
+                    k += 2
+                else:
+                    k += 1
+            if k >= len(rest):
+                return names
+            verb = rest[k].lower()
+            ok = False
+            if exe == "npm" and verb in {"install", "i", "ci", "add"}:
+                # npm ci has no packages — only count when install/add/i with args
+                ok = verb != "ci"
+            elif exe in {"yarn", "pnpm"} and verb == "add":
+                ok = True
+            elif exe == "bun" and verb in {"add", "install"}:
+                ok = True
+            if ok:
+                names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="npm")
+            return names
+
+        # pip / pip3 / poetry / uv
+        if exe in _DOCKER_PIP_EXES:
+            rest = tokens[i + 1 :]
+            if exe == "uv" and rest and rest[0].lower() == "pip":
+                rest = rest[1:]
+            k = 0
+            while k < len(rest) and rest[k].startswith("-"):
+                flag = rest[k].split("=", 1)[0]
+                if "=" in rest[k]:
+                    k += 1
+                elif flag in _DOCKER_VALUE_FLAGS:
+                    k += 2
+                else:
+                    k += 1
+            if k >= len(rest):
+                return names
+            verb = rest[k].lower()
+            if verb in {"install", "add"}:
+                names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="pep508")
+            return names
+
+        # Unrecognized leading token — advance past env/flags/cd and keep scanning.
+        if exe in {"cd", "export", "set", "unset", "true", "false", ":", "command"}:
+            # cd /path — skip path arg
+            if exe == "cd" and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        if raw.startswith("-"):
+            flag = raw.split("=", 1)[0]
+            if "=" in raw:
+                i += 1
+            elif flag in _DOCKER_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+            continue
+        # Unknown command (echo/printf/uninstall/…) — stop this argv walk.
+        if exe in {"echo", "printf", "label", "env", "uninstall", "remove", "rm"}:
+            return names
+        # Fall through: try next token (e.g. after a lone assignment already handled).
+        i += 1
+
+    return names
+
+
+def _dockerfile_names_from_shell_script(script: str) -> set[str]:
+    names: set[str] = set()
+    for command in _dockerfile_split_commands(script):
+        # Ignore uninstall-style commands entirely.
+        lower = command.lstrip().lower()
+        if lower.startswith("npm uninstall") or lower.startswith("pip uninstall"):
+            continue
+        if lower.startswith("echo ") or lower.startswith("printf "):
+            continue
+        argv = _dockerfile_tokenize_shell(command)
+        names |= _dockerfile_names_from_argv(argv)
+    return names
+
+
+def _dockerfile_parse_json_or_fallback(body: str) -> list[str] | None:
+    """Return JSON exec argv, or None to fall back to shell parsing."""
+    text = (body or "").lstrip()
+    if not text.startswith("["):
+        return None
+    try:
+        data = json.loads(text)
+    except Exception:
+        # Malformed JSON — treat the whole body as shell (safe fallback).
+        return None
+    if isinstance(data, list) and all(isinstance(x, str) for x in data):
+        return data
+    return None
+
+
+def _package_names_from_dockerfile(text: str) -> set[str]:
+    """Extract dependency names from Dockerfile install commands (tolerant, O(n)).
+
+    Handles continuations (including ``# escape=``), CRLF, heredocs, JSON exec
+    (and ``sh -c`` inside it), RUN flags such as ``--mount``, env prefixes,
+    ``sudo``, absolute paths, ``python -m pip``, CMD/ENTRYPOINT/ONBUILD RUN, and
+    command chaining. Echo/printf/LABEL/ENV/comments/uninstall are ignored.
     """
     names: set[str] = set()
     try:
-        lines = _dockerfile_logical_lines(text)
+        bodies = _dockerfile_instruction_bodies(text)
     except Exception:
         return names
-    for line in lines:
-        stripped = line.strip()
-        if not stripped.upper().startswith("RUN"):
-            continue
-        body = stripped[3:].lstrip()
-        if not body:
-            continue
-        # JSON exec form: RUN ["npm", "install", "express@4"]
-        if body.startswith("["):
-            try:
-                argv = json.loads(body)
-            except Exception:
+    for body in bodies:
+        try:
+            stripped = _dockerfile_peel_leading_flags(body)
+            argv = _dockerfile_parse_json_or_fallback(stripped)
+            if argv is not None:
+                names |= _dockerfile_names_from_argv(argv)
                 continue
-            if isinstance(argv, list) and all(isinstance(x, str) for x in argv):
-                names |= _dockerfile_names_from_json_exec(argv)
+            names |= _dockerfile_names_from_shell_script(stripped)
+        except Exception:
             continue
-        # Shell form — split on && (outside quotes) so chained installs each count.
-        for segment in _split_dockerfile_shell_and(body):
-            names |= _dockerfile_names_from_shell_command(segment)
     return names
 
 
