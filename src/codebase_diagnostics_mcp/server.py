@@ -584,6 +584,23 @@ def _authorize_params_from_mapping(data: Any) -> dict[str, str]:
     return {}
 
 
+def _continue_navigation_response(
+    destination_url: str,
+    *,
+    heading: str,
+    message: str,
+    link_text: str,
+) -> HTMLResponse:
+    """Same-origin 200 that starts a fresh navigation (CSP form-action safe)."""
+    html_doc, headers = oauth.render_continue_navigation_page(
+        destination_url,
+        heading=heading,
+        message=message,
+        link_text=link_text,
+    )
+    return HTMLResponse(html_doc, status_code=200, headers=headers)
+
+
 @mcp.custom_route("/oauth/authorize", methods=["GET", "POST"])
 async def oauth_authorize(request: Request) -> Response:
     """Branded Email + Company (and GitHub) sign-in; issues a short-lived auth code."""
@@ -751,7 +768,14 @@ async def _oauth_authorize_impl(request: Request) -> Response:
         email_verified=False,
     )
     location = oauth.build_authorize_redirect(redirect_uri, code=auth.code, state=state)
-    return RedirectResponse(url=location, status_code=302, headers={"Cache-Control": "no-store"})
+    # 200 continue page (not 302): breaks CSP form-action redirect-chain to the
+    # MCP client redirect_uri (loopback / custom scheme).
+    return _continue_navigation_response(
+        location,
+        heading="Returning to your client",
+        message="Authorization succeeded. Continue to return to your MCP client.",
+        link_text="Return to client",
+    )
 
 
 @mcp.custom_route("/oauth/github/start", methods=["POST"])
@@ -832,7 +856,16 @@ async def oauth_github_start(request: Request) -> Response:
         except RuntimeError as exc:
             return safe_error(str(exc), status_code=503)
 
-        return RedirectResponse(url=authorize_url, status_code=302, headers={"Cache-Control": "no-store"})
+        # 200 continue page (not 302): Chrome applies form-action to the whole
+        # POST redirect chain, including github.com and (for returning users)
+        # the eventual MCP client redirect_uri. A same-origin 200 starts a
+        # fresh navigation that is not subject to the authorize page CSP.
+        return _continue_navigation_response(
+            authorize_url,
+            heading="Continue to GitHub",
+            message="Continue to GitHub to authorize Codebase Diagnostics MCP.",
+            link_text="Continue to GitHub",
+        )
     finally:
         clear_request_public_base()
 

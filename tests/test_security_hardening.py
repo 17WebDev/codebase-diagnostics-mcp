@@ -114,6 +114,17 @@ def _register_client(redirect_uri: str = "http://127.0.0.1:8765/callback") -> di
     return json.loads(resp.body.decode())
 
 
+def _success_redirect_url(resp) -> str:
+    """Authorize/GitHub-start success is a 200 continue page (CSP form-action safe)."""
+    if resp.status_code in (302, 303, 307):
+        return resp.headers["location"]
+    assert resp.status_code == 200, getattr(resp, "body", resp)
+    body = resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else str(resp.body)
+    url = oauth.continue_navigation_url_from_html(body)
+    assert url, f"missing continue-link in response: {body[:500]}"
+    return url
+
+
 def _csrf() -> tuple[str, list[tuple[bytes, bytes]], str]:
     token = secrets.token_urlsafe(32)
     headers = [(b"cookie", f"{CSRF_COOKIE_NAME}={token}".encode("ascii"))]
@@ -391,7 +402,7 @@ def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.Mo
             )
         )
     )
-    assert resp.status_code == 302, resp.body
+    _success_redirect_url(resp)
     assert len(results) == 2
     assert all(r.get("skipped") is True for r in results)
     assert all(r.get("reason") == "unverified_or_non_work_email" for r in results)
@@ -435,7 +446,7 @@ def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     first = post_once("a@acme.io")
-    assert first.status_code == 302, first.body
+    _success_redirect_url(first)
     second = post_once("b@acme.io")
     assert second.status_code == 429
 
@@ -535,7 +546,7 @@ def test_authorize_uses_async_forwards_not_threadpool(monkeypatch: pytest.Monkey
             )
         )
     )
-    assert resp.status_code == 302
+    _success_redirect_url(resp)
     assert seen == ["crm-async", "instantly-async"]
 
 

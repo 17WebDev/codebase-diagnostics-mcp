@@ -129,6 +129,17 @@ def _register_client(redirect_uri: str = "http://127.0.0.1:8765/callback") -> di
     return json.loads(resp.body.decode())
 
 
+def _success_redirect_url(resp) -> str:
+    """Authorize/GitHub-start success is a 200 continue page (CSP form-action safe)."""
+    if resp.status_code in (302, 303, 307):
+        return resp.headers["location"]
+    assert resp.status_code == 200, getattr(resp, "body", resp)
+    body = resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else str(resp.body)
+    url = oauth.continue_navigation_url_from_html(body)
+    assert url, f"missing continue-link in response: {body[:500]}"
+    return url
+
+
 def _csrf_bits() -> tuple[list[tuple[bytes, bytes]], str, str]:
     token = secrets.token_urlsafe(32)
     return (
@@ -446,8 +457,7 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
             )
         )
     )
-    assert start.status_code == 302
-    location = start.headers["location"]
+    location = _success_redirect_url(start)
     assert location.startswith("https://github.com/login/oauth/authorize?")
     qs = parse_qs(urlparse(location).query)
     assert qs["client_id"] == ["gh-client-id"]
@@ -637,8 +647,7 @@ def _start_github_pending(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, li
             )
         )
     )
-    assert start.status_code == 302
-    qs = parse_qs(urlparse(start.headers["location"]).query)
+    qs = parse_qs(urlparse(_success_redirect_url(start)).query)
     return qs["state"][0], csrf_token, csrf_headers
 
 
@@ -721,7 +730,7 @@ def test_github_oauth_pkce_and_csrf_success_path(monkeypatch: pytest.MonkeyPatch
             )
         )
     )
-    qs = parse_qs(urlparse(start.headers["location"]).query)
+    qs = parse_qs(urlparse(_success_redirect_url(start)).query)
     assert qs["code_challenge_method"] == ["S256"]
     assert "code_challenge" in qs
     assert "public_repo" not in qs["scope"][0]

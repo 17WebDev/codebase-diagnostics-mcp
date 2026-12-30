@@ -40,6 +40,17 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     reset_rate_limiters_for_tests()
 
 
+def _success_redirect_url(resp) -> str:
+    """Authorize/GitHub-start success is a 200 continue page (CSP form-action safe)."""
+    if resp.status_code in (302, 303, 307):
+        return resp.headers["location"]
+    assert resp.status_code == 200, getattr(resp, "body", resp)
+    body = resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else str(resp.body)
+    url = oauth.continue_navigation_url_from_html(body)
+    assert url, f"missing continue-link in response: {body[:500]}"
+    return url
+
+
 def _csrf_bits() -> tuple[list[tuple[bytes, bytes]], str]:
     token = secrets.token_urlsafe(32)
     return [(b"cookie", f"{CSRF_COOKIE_NAME}={token}".encode("ascii"))], f"&{CSRF_FORM_FIELD}={token}"
@@ -240,7 +251,7 @@ def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = 
 )
 def test_authorize_accepts_personal_email_tagged(monkeypatch: pytest.MonkeyPatch, email: str) -> None:
     resp, calls = _authorize_post(monkeypatch, email)
-    assert resp.status_code == 302, resp.body
+    _success_redirect_url(resp)
     assert len(calls) == 1
     assert calls[0]["email"] == email
     assert calls[0]["email_domain_type"] == "Personal Email"
@@ -250,7 +261,7 @@ def test_authorize_accepts_personal_email_tagged(monkeypatch: pytest.MonkeyPatch
 
 def test_authorize_accepts_company_email_tagged(monkeypatch: pytest.MonkeyPatch) -> None:
     resp, calls = _authorize_post(monkeypatch, "jane@acme.com", company="Acme Corp")
-    assert resp.status_code == 302, resp.body
+    _success_redirect_url(resp)
     assert len(calls) == 1
     assert calls[0]["email"] == "jane@acme.com"
     assert calls[0]["email_domain_type"] == "Company Domain"
@@ -347,8 +358,7 @@ def test_authorize_forwards_lead_and_token_pkce(monkeypatch: pytest.MonkeyPatch)
             )
         )
     )
-    assert resp.status_code == 302, resp.body
-    location = resp.headers["location"]
+    location = _success_redirect_url(resp)
     parsed = urlparse(location)
     assert parsed.netloc == "127.0.0.1:8765"
     qs = parse_qs(parsed.query)
@@ -419,7 +429,7 @@ def test_token_rejects_bad_pkce(monkeypatch: pytest.MonkeyPatch) -> None:
             )
         )
     )
-    code = parse_qs(urlparse(auth.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_success_redirect_url(auth)).query)["code"][0]
     bad_body = (
         f"grant_type=authorization_code&code={code}"
         f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
@@ -791,8 +801,7 @@ def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch
             )
         )
     )
-    assert resp.status_code == 302, resp.body
-    location = resp.headers["location"]
+    location = _success_redirect_url(resp)
     qs = parse_qs(urlparse(location).query)
     assert qs["code"][0]
     assert qs["state"] == ["s1"]
@@ -849,7 +858,7 @@ def test_authorize_calls_instantly_with_expected_payload(monkeypatch: pytest.Mon
             )
         )
     )
-    assert resp.status_code == 302, resp.body
+    _success_redirect_url(resp)
     http_calls = [c for c in instantly_calls if "url" in c]
     assert len(http_calls) == 1
     call = http_calls[0]
