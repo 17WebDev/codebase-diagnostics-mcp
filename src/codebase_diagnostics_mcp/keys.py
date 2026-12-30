@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -25,6 +26,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
+
+logger = logging.getLogger(__name__)
 
 from .attribution import (
     LeadAttribution,
@@ -47,6 +50,8 @@ from .security import (
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 LEAD_SOURCE = "Codebase Diagnostics MCP"
 LEAD_FORWARD_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
+# Fields allowed on the CRM JSON body — never include tokens, secrets, or keys.
+LEAD_PAYLOAD_ALLOWED_KEYS = frozenset({"email", "company", "source", "page", "notes"})
 
 # Reject common personal / free-mail domains for work-email lead capture.
 PERSONAL_EMAIL_DOMAINS = frozenset({
@@ -288,7 +293,11 @@ def email_key_lead_payload(
     page: str = "",
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
-    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for email-for-key leads."""
+    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for email-for-key leads.
+
+    Includes email, company name, and source identifying Codebase Diagnostics.
+    Never includes MCP keys, OAuth secrets, or other credentials.
+    """
     payload: dict[str, Any] = {
         "email": email,
         "company": company,
@@ -303,6 +312,21 @@ def email_key_lead_payload(
     return payload
 
 
+def _lead_webhook_url() -> str:
+    """Resolve CRM webhook URL from env, falling back to the production default."""
+    return os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+
+
+def _log_lead_forward_failure(*, status: int | None = None, exc_type: str | None = None) -> None:
+    """Log CRM forward failures without email, company, or other personal data."""
+    if exc_type:
+        logger.warning("lead_webhook_failed error_type=%s", exc_type)
+    elif status is not None:
+        logger.warning("lead_webhook_failed http_status=%s", status)
+    else:
+        logger.warning("lead_webhook_failed")
+
+
 def forward_lead(
     *,
     email: str,
@@ -310,9 +334,10 @@ def forward_lead(
     page: str = "",
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
+    """POST one email-for-key lead to the CRM (sync, short timeout). Failures never raise."""
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-    url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    url = _lead_webhook_url()
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
     payload = email_key_lead_payload(
@@ -324,8 +349,10 @@ def forward_lead(
         )
         if 200 <= status < 300:
             return {"sent": True, "status": status, "payload": payload}
+        _log_lead_forward_failure(status=status)
         return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
     except Exception as exc:
+        _log_lead_forward_failure(exc_type=type(exc).__name__)
         return {
             "sent": False,
             "reason": f"Webhook failed ({type(exc).__name__}).",
@@ -340,10 +367,10 @@ async def forward_lead_async(
     page: str = "",
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
-    """Non-blocking CRM forward for /api/keys (short timeout)."""
+    """CRM forward for /api/keys with a short timeout; never raises into the signup path."""
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-    url = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
+    url = _lead_webhook_url()
     if not str(url).startswith("https://"):
         return {"sent": False, "reason": "Lead webhook must use HTTPS."}
     payload = email_key_lead_payload(
@@ -355,8 +382,10 @@ async def forward_lead_async(
         )
         if 200 <= status < 300:
             return {"sent": True, "status": status, "payload": payload}
+        _log_lead_forward_failure(status=status)
         return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
     except Exception as exc:
+        _log_lead_forward_failure(exc_type=type(exc).__name__)
         return {
             "sent": False,
             "reason": f"Webhook failed ({type(exc).__name__}).",

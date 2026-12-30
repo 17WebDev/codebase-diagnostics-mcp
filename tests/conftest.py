@@ -12,10 +12,15 @@ from codebase_diagnostics_mcp import oauth, state
 from codebase_diagnostics_mcp.keys import reset_for_tests as reset_keys
 from codebase_diagnostics_mcp.security import reset_rate_limiters_for_tests
 
+# Never blank and never the live CRM — closed local port so accidental POSTs fail fast.
+TEST_LEAD_WEBHOOK_URL = "https://127.0.0.1:9/test-leads"
+
 
 @pytest.fixture(autouse=True)
 def _reset_stores(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
+    # Pin a dummy local webhook for every test so nothing falls through to the live CRM.
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", TEST_LEAD_WEBHOOK_URL)
     state.reset_sessions_for_tests()
     oauth.reset_oauth_state_for_tests()
     reset_keys()

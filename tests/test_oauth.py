@@ -30,7 +30,7 @@ def _oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()
@@ -604,8 +604,9 @@ def test_forward_oauth_lead_payload_company_domain(
     assert result["lead_id"] == "L1"
     assert result["email_domain_type"] == "Company Domain"
     assert result["tags"] == ["Codebase Diagnostics MCP", "Company Domain"]
-    assert captured["url"] == oauth.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == "https://127.0.0.1:9/test-leads"
     assert captured["timeout"] <= 5.0
+    assert oauth.DEFAULT_LEAD_WEBHOOK_URL == "https://ost-crm.onrender.com/api/public/leads"
     assert captured["body"]["source"] == "Codebase Diagnostics MCP"
     assert captured["body"]["email"] == "ops@oneseventech.com"
     assert captured["body"]["company"] == "OneSeven Tech"

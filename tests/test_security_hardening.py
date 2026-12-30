@@ -41,7 +41,7 @@ def _hardening_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     oauth.reset_oauth_state_for_tests()

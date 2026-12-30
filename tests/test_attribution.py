@@ -25,7 +25,7 @@ def _reset(monkeypatch: pytest.MonkeyPatch) -> None:
     keys.reset_for_tests()
     oauth.reset_oauth_state_for_tests()
     reset_rate_limiters_for_tests()
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)

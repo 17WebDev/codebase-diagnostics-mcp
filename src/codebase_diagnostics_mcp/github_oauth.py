@@ -525,9 +525,12 @@ async def complete_github_callback(
             )
             result = _parse_oauth_lead_response(enriched, status, raw)
             result["payload"] = enriched
+            if not result.get("sent"):
+                logger.warning("github_oauth_lead_webhook_failed http_status=%s", status)
             return result
         except Exception as exc:
-            logger.warning("GitHub OAuth lead webhook failed: %s", type(exc).__name__)
+            # Failures: exception type only — never email/company/PII.
+            logger.warning("github_oauth_lead_webhook_failed error_type=%s", type(exc).__name__)
             return {
                 "sent": False,
                 "reason": f"Webhook failed ({type(exc).__name__}).",

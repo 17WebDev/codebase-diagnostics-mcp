@@ -50,7 +50,7 @@ def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("GITHUB_OAUTH_CLIENT_ID", raising=False)
     monkeypatch.delenv("GITHUB_OAUTH_CLIENT_SECRET", raising=False)
     monkeypatch.delenv("GITHUB_OAUTH_SCOPES", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)

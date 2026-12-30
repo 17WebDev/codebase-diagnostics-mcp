@@ -54,10 +54,9 @@ MANIFEST_BASENAMES = frozenset(
         "wrangler.toml",
         "serverless.yml",
         "serverless.yaml",
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "COPYING",
+        # LICENSE / README / COPYING are intentionally excluded: they are prose,
+        # not dependency manifests, and substring scans false-positive on words
+        # like "express" (MIT "EXPRESS OR IMPLIED").
     }
 )
 

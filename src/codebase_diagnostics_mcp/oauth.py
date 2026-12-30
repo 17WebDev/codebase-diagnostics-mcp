@@ -878,9 +878,12 @@ def forward_oauth_lead(
         )
         result = _parse_oauth_lead_response(payload, status, raw)
         result["payload"] = payload
+        if not result.get("sent"):
+            # Failures: log status only — never email/company/PII.
+            logger.warning("oauth_lead_webhook_failed http_status=%s", status)
         return result
     except Exception as exc:
-        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
+        logger.warning("oauth_lead_webhook_failed error_type=%s", type(exc).__name__)
         return {
             "sent": False,
             "reason": f"Webhook failed ({type(exc).__name__}).",
@@ -897,7 +900,7 @@ async def forward_oauth_lead_async(
     *,
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
-    """Non-blocking CRM lead forward (httpx.AsyncClient, short timeout)."""
+    """CRM lead forward with a short httpx timeout; failures never raise to the caller."""
     if not lead_webhook_allowed(email):
         log_oauth_event(
             {
@@ -930,9 +933,11 @@ async def forward_oauth_lead_async(
         )
         result = _parse_oauth_lead_response(payload, status, raw)
         result["payload"] = payload
+        if not result.get("sent"):
+            logger.warning("oauth_lead_webhook_failed http_status=%s", status)
         return result
     except Exception as exc:
-        logger.warning("OAuth lead webhook failed: %s", type(exc).__name__)
+        logger.warning("oauth_lead_webhook_failed error_type=%s", type(exc).__name__)
         return {
             "sent": False,
             "reason": f"Webhook failed ({type(exc).__name__}).",

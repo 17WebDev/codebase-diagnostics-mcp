@@ -14,6 +14,9 @@ from codebase_diagnostics_mcp import keys
 from codebase_diagnostics_mcp.security import reset_rate_limiters_for_tests
 from codebase_diagnostics_mcp.server import api_keys_create, api_keys_options, transport_security_settings
 
+# Must match conftest.TEST_LEAD_WEBHOOK_URL — never blank, never the live CRM.
+TEST_LEAD_WEBHOOK_URL = "https://127.0.0.1:9/test-leads"
+
 
 INITIALIZE_PAYLOAD = {
     "jsonrpc": "2.0",
@@ -34,7 +37,7 @@ def _reset_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_KEY_SECRET", raising=False)
     monkeypatch.delenv("MCP_KEY_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
-    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", TEST_LEAD_WEBHOOK_URL)
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
 
@@ -353,7 +356,7 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json", fake_post)
     result = keys.forward_lead(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics")
     assert result["sent"] is True
-    assert captured["url"] == keys.DEFAULT_LEAD_WEBHOOK_URL
+    assert captured["url"] == TEST_LEAD_WEBHOOK_URL
     assert captured["timeout"] <= 5.0
     assert captured["body"] == {
         "email": "eng@acme.io",
@@ -361,3 +364,6 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
         "source": "Codebase Diagnostics MCP",
         "page": "/mcp/aws-diagnostics",
     }
+    assert set(captured["body"]) <= keys.LEAD_PAYLOAD_ALLOWED_KEYS
+    # Production default stays the intended CRM endpoint (env overrides in tests).
+    assert keys.DEFAULT_LEAD_WEBHOOK_URL == "https://ost-crm.onrender.com/api/public/leads"

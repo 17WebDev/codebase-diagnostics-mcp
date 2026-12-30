@@ -43,13 +43,35 @@ MCP_TRANSPORT=streamable-http MCP_REMOTE_MODE=1 codebase-diagnostics-mcp --host 
 
 ## Lead capture & attribution
 
-Both email-for-key and OAuth flows capture Referer, UTM params, landing page, User-Agent, and OAuth client metadata. JSON is POSTed to `ONESEVEN_LEAD_WEBHOOK_URL` **only when the URL starts with `https://`**, with:
+Both email-for-key (`POST /api/keys`) and OAuth flows capture Referer, UTM params, landing page, User-Agent, and OAuth client metadata. Each successful work-email signup POSTs **once** to the CRM webhook.
 
-- `source`: `"Codebase Diagnostics MCP"`
-- `page`: Source Page
-- `notes`: structured `Attribution: …` summary
+### CRM webhook (`ONESEVEN_LEAD_WEBHOOK_URL`)
 
-Personal / disposable emails skip CRM/Instantly. Hardening includes CSRF, honeypot, rate limits, 8 KB body caps, security headers, and LRU-bounded in-memory stores.
+Set this on the hosted service so production signups reach the OneSeven CRM:
+
+```bash
+ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads
+```
+
+- Must be `https://` (non-HTTPS values are refused).
+- If unset, the process falls back to the same production URL above; set it explicitly at release so the destination is intentional.
+- Payload fields: `email`, `company`, `source` (`"Codebase Diagnostics MCP"`), optional `page` / `notes` (and OAuth extras such as `email_domain_type`, `tags`). **No secrets, MCP keys, or tokens** are included.
+- Forwards use a short timeout (~5s). CRM slow/down never fails signup; failures are logged without email/company.
+- Personal / disposable emails skip CRM and Instantly.
+
+Optional Instantly: `INSTANTLY_API_KEY`, `INSTANTLY_CAMPAIGN_ID`.
+
+Hardening includes CSRF, honeypot, rate limits, 8 KB body caps, security headers, and LRU-bounded in-memory stores.
+
+### Release checklist (CRM)
+
+Do **not** change production settings from CI. At release, set on the Render (or host) service:
+
+1. `ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads`
+2. Confirm `MCP_KEY_SECRET` remains set (signing; never sent in lead payloads)
+3. Optional: `INSTANTLY_API_KEY` + `INSTANTLY_CAMPAIGN_ID` if Instantly sync is desired
+4. Redeploy / restart the service after setting the env var
+5. Smoke-test one work-email signup and confirm a lead appears in ost-crm
 
 ## Auth for diagnostics
 
