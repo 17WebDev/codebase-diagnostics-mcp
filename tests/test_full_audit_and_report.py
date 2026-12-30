@@ -39,9 +39,11 @@ def test_build_report_helpers(mock_github):
     run_full_codebase_audit("acme", "widgets")
     rep = build_report()
     assert rep["generator"].startswith("OneSeven Tech")
-    assert rep["repository"] == "acme/widgets"
+    # Repository identity is external GitHub text — marked untrusted but still readable.
+    assert "acme/widgets" in str(rep["repository"])
     md = to_markdown(rep)
     html = to_html(rep)
     assert "Severity Overview" in md
     assert "Executive Report" in html
     assert "Review Your Findings" in md
+    assert "[untrusted]" in md

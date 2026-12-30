@@ -9,6 +9,7 @@ from typing import Any
 
 from .. import state
 from ..models import SEVERITY_ORDER, Finding
+from ..untrusted import UNTRUSTED_DATA_INSTRUCTION, escape_for_markdown, sanitize_untrusted
 from ._common import finish_result, safe_tool_error
 
 TOOL = "generate_executive_report"
@@ -62,14 +63,18 @@ def build_report() -> dict[str, Any]:
 
 
 def to_markdown(rep: dict[str, Any]) -> str:
+    repo = sanitize_untrusted(rep.get("repository") or "n/a")
+    ref = sanitize_untrusted(rep.get("ref") or "n/a")
     lines = [
         "# Codebase Diagnostics Executive Report",
         "",
         f"_Prepared with the {GENERATOR} (read-only GitHub scan)._",
         "",
+        f"_{UNTRUSTED_DATA_INSTRUCTION}_",
+        "",
         f"Generated: {rep.get('generated_at')}  ",
-        f"Repository: {rep.get('repository') or 'n/a'}  ",
-        f"Ref: {rep.get('ref') or 'n/a'}",
+        f"Repository: {escape_for_markdown(repo)}  ",
+        f"Ref: {escape_for_markdown(ref)}",
         "",
         "## Severity Overview",
         "",
@@ -95,11 +100,12 @@ def to_markdown(rep: dict[str, Any]) -> str:
         lines.append("")
     lines.extend(["## Top Findings", ""])
     for f in (rep.get("findings") or [])[:40]:
-        lines.append(f"- **[{f.get('severity')}]** {f.get('title')} (`{f.get('category')}`)")
+        title = escape_for_markdown(sanitize_untrusted(f.get("title")))
+        lines.append(f"- **[{f.get('severity')}]** {title} (`{f.get('category')}`)")
         if f.get("resource"):
-            lines.append(f"  - Path: `{f.get('resource')}`")
+            lines.append(f"  - Path: `{escape_for_markdown(sanitize_untrusted(f.get('resource')))}`")
         if f.get("recommendation"):
-            lines.append(f"  - Next: {f.get('recommendation')}")
+            lines.append(f"  - Next: {escape_for_markdown(f.get('recommendation'))}")
     cta = rep.get("cta") or {}
     lines.extend(
         [
@@ -123,9 +129,9 @@ def to_html(rep: dict[str, Any]) -> str:
         rows.append(
             "<tr>"
             f"<td>{esc(f.get('severity'))}</td>"
-            f"<td>{esc(f.get('title'))}</td>"
+            f"<td>{esc(sanitize_untrusted(f.get('title')))}</td>"
             f"<td>{esc(f.get('category'))}</td>"
-            f"<td><code>{esc(f.get('resource') or '')}</code></td>"
+            f"<td><code>{esc(sanitize_untrusted(f.get('resource') or ''))}</code></td>"
             "</tr>"
         )
     module_blocks = []
@@ -167,7 +173,8 @@ a.cta{{display:inline-block;margin-top:1.5rem;background:#166534;color:#fff;padd
 <header>
   <p>OneSeven Tech</p>
   <h1>Codebase Diagnostics Executive Report</h1>
-  <p>{esc(rep.get('repository'))} · {esc(rep.get('ref'))}</p>
+  <p>{esc(sanitize_untrusted(rep.get('repository')))} · {esc(sanitize_untrusted(rep.get('ref')))}</p>
+  <p><em>{esc(UNTRUSTED_DATA_INSTRUCTION)}</em></p>
   <p>{esc(rep.get('generated_at'))}</p>
 </header>
 <main>

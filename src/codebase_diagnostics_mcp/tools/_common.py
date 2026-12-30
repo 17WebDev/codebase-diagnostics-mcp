@@ -8,8 +8,19 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import state
-from ..github_client import GitHubClient, GitHubError, client_from_session
+from ..github_client import (
+    GitHubClient,
+    GitHubError,
+    client_from_session,
+    validate_owner_repo,
+    validate_ref,
+)
 from ..models import Finding, Severity, ToolResult
+from ..untrusted import (
+    sanitize_untrusted,
+    sanitize_untrusted_list,
+    sanitize_untrusted_mapping,
+)
 
 SOURCE_EXTS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".rb", ".php",
@@ -86,7 +97,23 @@ def is_test_path(path: str) -> bool:
 
 
 def blob_paths(tree: list[dict[str, Any]]) -> list[str]:
+    # Paths are sanitized at finding/summary emission; keep raw for scoring heuristics.
     return [str(i.get("path")) for i in tree if i.get("type") == "blob" and i.get("path")]
+
+
+def _sanitize_repo_meta(meta: dict[str, Any], owner: str, repo: str) -> dict[str, Any]:
+    """Return a copy of repo metadata with external string fields marked untrusted."""
+    out = dict(meta)
+    full = meta.get("full_name") or f"{owner}/{repo}"
+    out["full_name"] = sanitize_untrusted(full)
+    if meta.get("description") is not None:
+        out["description"] = sanitize_untrusted(meta.get("description"))
+    out["topics"] = sanitize_untrusted_list(meta.get("topics") or [])
+    if meta.get("language") is not None:
+        out["language"] = sanitize_untrusted(meta.get("language"), max_len=128)
+    if meta.get("default_branch") is not None:
+        out["default_branch"] = sanitize_untrusted(meta.get("default_branch"), max_len=256)
+    return out
 
 
 def connect_repo(
@@ -96,43 +123,128 @@ def connect_repo(
     ref: str | None = None,
     token: str | None = None,
 ) -> tuple[GitHubClient, dict[str, Any], list[dict[str, Any]]]:
+    owner, repo = validate_owner_repo(owner, repo)
+    safe_ref = validate_ref(ref)
     client = client_from_session(token)
     meta = client.get_repo(owner, repo)
-    tree = client.list_tree(owner, repo, ref=ref or meta.get("default_branch"))
+    tree = client.list_tree(owner, repo, ref=safe_ref or meta.get("default_branch"))
+    safe_meta = _sanitize_repo_meta(meta, owner, repo)
+    branch = safe_ref or meta.get("default_branch")
+    safe_branch = sanitize_untrusted(branch, max_len=256) if branch else None
     state.get_session().connection = {
         "token": client.token,
         "owner": owner,
         "repo": repo,
-        "ref": ref or meta.get("default_branch"),
+        "ref": branch,
         "full_name": meta.get("full_name") or f"{owner}/{repo}",
     }
     state.INVENTORY.update(
         {
-            "owner": owner,
-            "repo": repo,
-            "full_name": meta.get("full_name") or f"{owner}/{repo}",
-            "default_branch": meta.get("default_branch"),
-            "ref": ref or meta.get("default_branch"),
+            "owner": sanitize_untrusted(owner, max_len=128),
+            "repo": sanitize_untrusted(repo, max_len=128),
+            "full_name": safe_meta["full_name"],
+            "default_branch": safe_meta.get("default_branch"),
+            "ref": safe_branch,
             "private": bool(meta.get("private")),
-            "language": meta.get("language"),
+            "language": safe_meta.get("language"),
             "size_kb": meta.get("size"),
             "pushed_at": meta.get("pushed_at"),
             "created_at": meta.get("created_at"),
             "license": (meta.get("license") or {}).get("spdx_id") if isinstance(meta.get("license"), dict) else None,
-            "topics": meta.get("topics") or [],
+            "topics": safe_meta.get("topics") or [],
+            "description": safe_meta.get("description"),
             "tree_count": len(tree),
         }
     )
+    # Keep raw meta for subsequent GitHub API calls (refs/paths must stay literal).
+    # External strings are marked untrusted in finish_result / finding().
     return client, meta, tree
 
 
+def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Mark external string fields in a tool summary; leave scores/bools intact."""
+    out: dict[str, Any] = {}
+    for key, value in summary.items():
+        if key in {
+            "ok",
+            "framing",
+            "own_ip_signal",
+            "decision",
+            "format",
+            "tools_run",
+            "severity_counts",
+            "report",
+            "markdown",
+            "html",
+            "content",
+            "stabilization_90_day",
+            "modules",
+            "cta",
+        }:
+            out[key] = value
+            continue
+        if key in {"full_name", "description", "repository", "primary_language", "ref", "error"}:
+            out[key] = sanitize_untrusted(value) if value is not None else value
+            continue
+        if key in {"topics", "manifests", "key_dependencies"}:
+            # External GitHub strings (topics, paths, dependency names).
+            if isinstance(value, list):
+                out[key] = sanitize_untrusted_list(value)
+            else:
+                out[key] = value
+            continue
+        if key in {"frameworks", "databases", "cloud_infra"}:
+            # Server-derived labels from fixed hint tables — keep client-stable.
+            out[key] = value
+            continue
+        if key == "top_commit_authors":
+            # Author logins/names are attacker-controlled JSON keys — mark them.
+            if isinstance(value, dict):
+                out[key] = sanitize_untrusted_mapping(value)
+            else:
+                out[key] = value
+            continue
+        if key == "languages":
+            # Preserve language name keys for clients; still strip controls.
+            if isinstance(value, dict):
+                out[key] = {
+                    sanitize_untrusted(str(k), max_len=128, mark=False): int(v)
+                    for k, v in value.items()
+                    if isinstance(v, (int, float))
+                }
+            else:
+                out[key] = value
+            continue
+        if key == "todo_hot_files" and isinstance(value, list):
+            cleaned = []
+            for item in value:
+                if isinstance(item, dict):
+                    cleaned.append(
+                        {
+                            "path": sanitize_untrusted(item.get("path")),
+                            "count": item.get("count"),
+                        }
+                    )
+                else:
+                    cleaned.append(item)
+            out[key] = cleaned
+            continue
+        if isinstance(value, str) and key.endswith(("_path", "_name", "path", "title", "detail")):
+            out[key] = sanitize_untrusted(value)
+            continue
+        out[key] = value
+    return out
+
+
 def finish_result(tool: str, summary: dict[str, Any], findings: list[Finding], errors: list[str] | None = None) -> dict[str, Any]:
-    result = ToolResult(tool=tool, summary=summary, findings=findings, errors=list(errors or []))
+    safe_summary = _sanitize_summary(summary)
+    safe_errors = [sanitize_untrusted(e, max_len=300) for e in (errors or [])]
+    result = ToolResult(tool=tool, summary=safe_summary, findings=findings, errors=safe_errors)
     state.save_result(result)
     return {
         "tool": tool,
         "ran_at": result.ran_at.isoformat(),
-        "summary": summary,
+        "summary": safe_summary,
         "findings": [f.model_dump(mode="json") for f in findings],
         "findings_count": len(findings),
         "errors": result.errors,
@@ -150,15 +262,16 @@ def finding(
     resource: str | None = None,
     recommendation: str = "",
 ) -> Finding:
+    safe_resource = sanitize_untrusted(resource) if resource is not None else None
     return Finding(
-        id=fid,
+        id=sanitize_untrusted(fid, max_len=256),
         tool=tool,
         category=category,
         severity=severity,
-        title=title,
-        detail=detail,
-        resource=resource,
-        path=resource,
+        title=sanitize_untrusted(title),
+        detail=sanitize_untrusted(detail) if detail else "",
+        resource=safe_resource,
+        path=safe_resource,
         recommendation=recommendation,
     )
 
@@ -210,4 +323,5 @@ def safe_tool_error(tool: str, exc: Exception) -> dict[str, Any]:
     msg = str(exc)
     if isinstance(exc, GitHubError):
         msg = str(exc)
+    # Never forward raw owner/repo/ref echoes; sanitize defensively.
     return finish_result(tool, {"ok": False, "error": msg}, [], errors=[msg])

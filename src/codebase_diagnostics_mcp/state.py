@@ -5,8 +5,11 @@ gets its own SessionState so concurrent remote users never see or overwrite
 each other's GitHub connection, inventory, or findings. Sessions idle longer
 than ``MCP_SESSION_TTL_SECONDS`` (default 1800) are dropped.
 
-In remote / OAuth mode each session is bound to the authenticated OAuth identity
-(``sub`` / email). Another Bearer token cannot reuse that session.
+In remote / OAuth mode each session is bound to the authenticated OAuth *sign-in*
+(``sid``). Email is never proof of ownership: a fresh email sign-in that only
+types the same address gets a different ``sid`` and cannot reuse another
+sign-in's session. Stable ``sub`` (``github:<id>`` / ``email:<addr>``) is kept
+separately for GitHub token lookup and display — never as the session lock.
 
 State lives only in memory.
 """
@@ -63,8 +66,11 @@ class SessionState:
     inventory: dict[str, Any] = field(default_factory=dict)
     connection: Any = None
     last_access: float = field(default_factory=time.monotonic)
+    # Unique per access-token issuance — the only session-binding key.
     oauth_sub: str | None = None
     oauth_email: str | None = None
+    # Stable principal (github:<id> / email:<addr>) for token-store lookup only.
+    oauth_principal: str | None = None
     # Optional bound repository identity for the session.
     repo_full_name: str | None = None
 
@@ -156,13 +162,25 @@ def downloads_store_for_tests() -> BoundedLRU[str, Download]:
 
 
 def github_oauth_subject(github_id: int | str) -> str:
-    """Stable GitHub-only subject used for token storage and session binding."""
+    """Stable GitHub-only subject used for token storage (not session binding)."""
     return f"github:{int(github_id)}"
 
 
 def email_oauth_subject(email: str) -> str:
     """Unverified email-form subject namespace (never collides with GitHub subjects)."""
     return f"email:{(email or '').strip().lower()}"
+
+
+def new_oauth_sid() -> str:
+    """Cryptographically unique sign-in id used as the MCP session binding key."""
+    return f"sid:{secrets.token_urlsafe(18)}"
+
+
+def is_oauth_sid(identity: str | None) -> bool:
+    if not identity:
+        return False
+    value = str(identity).strip()
+    return value.startswith("sid:") and len(value) > 8
 
 
 def is_github_oauth_subject(identity: str | None) -> bool:
@@ -182,22 +200,19 @@ def is_email_oauth_subject(identity: str | None) -> bool:
     return value.startswith("email:") and "@" in value[6:]
 
 
-def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> str | None:
-    """Resolve the session-binding identity.
-
-    Prefer an explicit ``sub`` (GitHub ``github:<id>`` or email-form ``email:<addr>``).
-    Raw emails are namespaced as ``email:<addr>`` so they can never equal a GitHub
-    subject or address the GitHub token store.
-    """
+def oauth_principal_key(*, sub: str | None = None, email: str | None = None) -> str | None:
+    """Stable principal for display / GitHub token-store lookup (never session binding)."""
     if sub is not None:
         value = str(sub).strip().lower()
         if value:
-            if is_github_oauth_subject(value) or is_email_oauth_subject(value):
+            if is_oauth_sid(value):
+                pass  # fall through to email
+            elif is_github_oauth_subject(value) or is_email_oauth_subject(value):
                 return value
-            # Legacy / plain email sub → treat as unverified email-form identity.
-            if "@" in value:
+            elif "@" in value and not value.startswith("sid:"):
                 return email_oauth_subject(value)
-            return value
+            elif value.startswith("github:") or value.startswith("email:"):
+                return value
     if email is not None:
         value = str(email).strip().lower()
         if value:
@@ -205,34 +220,61 @@ def oauth_identity_key(*, sub: str | None = None, email: str | None = None) -> s
     return None
 
 
+def oauth_identity_key(
+    *,
+    sid: str | None = None,
+    sub: str | None = None,
+    email: str | None = None,
+) -> str | None:
+    """Resolve the session-binding identity.
+
+    Binding requires a per-token ``sid``. Stable ``sub`` / email alone are never
+    enough — that would let a separate email sign-in that typed the same address
+    take over another client's ``mcp-session-id``.
+    """
+    if sid is not None:
+        value = str(sid).strip()
+        if is_oauth_sid(value):
+            return value
+        if value:
+            # Accept raw token sid bytes by namespacing.
+            return value if value.startswith("sid:") else f"sid:{value}"
+    # Legacy tokens without sid cannot bind or join sessions (fail closed).
+    _ = (sub, email)  # retained in signature for call-site compatibility
+    return None
+
+
 def bind_or_verify_oauth(
     key: str,
     *,
+    sid: str | None = None,
     sub: str | None = None,
     email: str | None = None,
 ) -> SessionState:
-    identity = oauth_identity_key(sub=sub, email=email)
+    identity = oauth_identity_key(sid=sid, sub=sub, email=email)
+    principal = oauth_principal_key(sub=sub, email=email)
     sess = get_session(key)
     with _lock:
         if sess.oauth_sub:
             if identity is None:
                 raise SessionAccessDenied(
-                    "This MCP session is bound to an authenticated OAuth identity; "
+                    "This MCP session is bound to an authenticated OAuth sign-in; "
                     "a matching Bearer token is required."
                 )
             if identity != sess.oauth_sub:
                 raise SessionAccessDenied(
-                    "OAuth identity does not match the identity bound to this MCP session."
+                    "OAuth sign-in does not match the sign-in bound to this MCP session."
                 )
             return sess
         if identity is not None:
             sess.oauth_sub = identity
-            # Keep a display/contact email separately; never use it as the token-store key.
+            sess.oauth_principal = principal
+            # Keep a display/contact email separately; never use it as the binding key.
             display_email = (email or "").strip().lower()
             if display_email and "@" in display_email and not display_email.startswith("email:"):
                 sess.oauth_email = display_email
-            elif is_email_oauth_subject(identity):
-                sess.oauth_email = identity[6:]
+            elif principal and is_email_oauth_subject(principal):
+                sess.oauth_email = principal[6:]
             else:
                 sess.oauth_email = display_email or None
         return sess

@@ -82,6 +82,9 @@ INFRA_PATH_HINTS = (
 )
 
 OWNER_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+OWNER_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$|^[A-Za-z0-9_]$")
+# Git refs: branch / tag / sha — no control chars or path traversal segments.
+REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
 
 
 class GitHubError(RuntimeError):
@@ -92,13 +95,55 @@ class GitHubError(RuntimeError):
         self.status_code = status_code
 
 
+def _safe_error_fragment(value: str, *, max_len: int = 64) -> str:
+    """Length-cap and strip controls so error text never echoes raw attacker input."""
+    from .untrusted import sanitize_untrusted
+
+    return sanitize_untrusted(value, max_len=max_len, mark=False) or "(redacted)"
+
+
+def is_valid_owner_or_repo_name(name: str) -> bool:
+    """True for a single GitHub owner or repo name; rejects ``.`` and ``..``."""
+    text = (name or "").strip()
+    if not text or text in {".", ".."}:
+        return False
+    if "/" in text or "\\" in text:
+        return False
+    return bool(OWNER_REPO_NAME_RE.match(text))
+
+
+def validate_owner_repo(owner: str, repo: str) -> tuple[str, str]:
+    owner_s = (owner or "").strip()
+    repo_s = (repo or "").strip()
+    if not is_valid_owner_or_repo_name(owner_s) or not is_valid_owner_or_repo_name(repo_s):
+        raise GitHubError("Invalid repository owner or name. Expected owner/repo.")
+    return owner_s, repo_s
+
+
+def validate_ref(ref: str | None, *, required: bool = False) -> str | None:
+    if ref is None:
+        if required:
+            raise GitHubError("Invalid git ref.")
+        return None
+    text = str(ref).strip()
+    if not text:
+        if required:
+            raise GitHubError("Invalid git ref.")
+        return None
+    if text in {".", ".."} or ".." in text.split("/"):
+        raise GitHubError("Invalid git ref.")
+    if not REF_RE.match(text):
+        raise GitHubError("Invalid git ref.")
+    return text
+
+
 def parse_owner_repo(value: str) -> tuple[str, str]:
     text = (value or "").strip().removeprefix("https://github.com/").removeprefix("http://github.com/")
     text = text.strip("/")
     match = OWNER_REPO_RE.match(text)
     if not match:
-        raise GitHubError(f"Invalid repository identifier: {value!r}. Expected owner/repo.")
-    return match.group(1), match.group(2)
+        raise GitHubError("Invalid repository identifier. Expected owner/repo.")
+    return validate_owner_repo(match.group(1), match.group(2))
 
 
 def resolve_token(token: str | None = None, *, identity: str | None = None) -> str | None:
@@ -192,35 +237,49 @@ class GitHubClient:
         if resp.status_code == 403:
             raise GitHubError("GitHub access forbidden (403). Check token scopes / rate limits.", status_code=403)
         if resp.status_code == 404:
-            raise GitHubError(f"GitHub resource not found: {path}", status_code=404)
+            raise GitHubError("GitHub resource not found.", status_code=404)
         if resp.status_code >= 400:
-            raise GitHubError(f"GitHub API error {resp.status_code} for {path}: {resp.text[:300]}", status_code=resp.status_code)
+            raise GitHubError(
+                f"GitHub API error {resp.status_code}: {_safe_error_fragment(resp.text, max_len=120)}",
+                status_code=resp.status_code,
+            )
         if resp.status_code == 204 or not resp.content:
             return None
         return resp.json()
 
     def get_repo(self, owner: str, repo: str) -> dict[str, Any]:
+        owner, repo = validate_owner_repo(owner, repo)
         return self.get(f"/repos/{owner}/{repo}")
 
     def list_languages(self, owner: str, repo: str) -> dict[str, int]:
+        owner, repo = validate_owner_repo(owner, repo)
         data = self.get(f"/repos/{owner}/{repo}/languages") or {}
         return {str(k): int(v) for k, v in data.items()}
 
     def list_tree(self, owner: str, repo: str, *, ref: str | None = None, recursive: bool = True) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         repo_meta = self.get_repo(owner, repo)
-        sha = ref or repo_meta.get("default_branch") or "HEAD"
+        sha = validate_ref(ref)
+        if sha is None:
+            try:
+                sha = validate_ref(repo_meta.get("default_branch"))
+            except GitHubError:
+                sha = None
+        sha = sha or "HEAD"
         params = {"recursive": "1"} if recursive else None
         data = self.get(f"/repos/{owner}/{repo}/git/trees/{quote(str(sha), safe='')}", params=params) or {}
         tree = data.get("tree") or []
         return [t for t in tree if isinstance(t, dict)]
 
     def get_file_content(self, owner: str, repo: str, path: str, *, ref: str | None = None) -> str:
+        owner, repo = validate_owner_repo(owner, repo)
+        ref = validate_ref(ref)
         params = {"ref": ref} if ref else None
         data = self.get(f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}", params=params)
         if not isinstance(data, dict):
-            raise GitHubError(f"Unexpected contents response for {path}")
+            raise GitHubError("Unexpected contents response for path.")
         if data.get("type") != "file":
-            raise GitHubError(f"Path is not a file: {path}")
+            raise GitHubError("Path is not a file.")
         encoding = data.get("encoding")
         content = data.get("content") or ""
         if encoding == "base64":
@@ -237,10 +296,12 @@ class GitHubClient:
         per_page: int = 100,
         max_pages: int = 3,
     ) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         out: list[dict[str, Any]] = []
         params: dict[str, Any] = {"per_page": min(100, per_page)}
-        if ref:
-            params["sha"] = ref
+        safe_ref = validate_ref(ref)
+        if safe_ref:
+            params["sha"] = safe_ref
         page = 1
         while page <= max_pages:
             params["page"] = page
@@ -262,6 +323,7 @@ class GitHubClient:
         per_page: int = 100,
         max_pages: int = 3,
     ) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         out: list[dict[str, Any]] = []
         params: dict[str, Any] = {"state": state, "per_page": min(100, per_page), "sort": "updated", "direction": "desc"}
         page = 1
@@ -277,15 +339,18 @@ class GitHubClient:
         return out
 
     def list_contributors(self, owner: str, repo: str, *, per_page: int = 100) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         data = self.get(f"/repos/{owner}/{repo}/contributors", params={"per_page": min(100, per_page), "anon": "true"}) or []
         return data if isinstance(data, list) else []
 
     def list_workflows(self, owner: str, repo: str) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         data = self.get(f"/repos/{owner}/{repo}/actions/workflows", params={"per_page": 100}) or {}
         workflows = data.get("workflows") if isinstance(data, dict) else None
         return workflows if isinstance(workflows, list) else []
 
     def list_releases(self, owner: str, repo: str, *, per_page: int = 30) -> list[dict[str, Any]]:
+        owner, repo = validate_owner_repo(owner, repo)
         data = self.get(f"/repos/{owner}/{repo}/releases", params={"per_page": min(100, per_page)}) or []
         return data if isinstance(data, list) else []
 
@@ -323,10 +388,13 @@ def client_from_session(token: str | None = None) -> GitHubClient:
     from . import state
 
     sess = state.get_session()
-    # Token lookup uses the namespaced OAuth subject only (github:<id>).
-    # Never fall back to oauth_email — email-form identities must not resolve
-    # stored GitHub OAuth tokens even when the addresses match.
-    identity = sess.oauth_sub
+    # Token lookup uses the stable principal only (github:<id>).
+    # Session binding uses oauth_sub (sid:…); never use sid or oauth_email for
+    # the GitHub token store — email-form identities must not resolve stored
+    # GitHub OAuth tokens even when the addresses match.
+    identity = sess.oauth_principal or (
+        sess.oauth_sub if state.is_github_oauth_subject(sess.oauth_sub) else None
+    )
     conn = sess.connection
     if token:
         return GitHubClient(token)

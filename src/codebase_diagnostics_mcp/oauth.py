@@ -615,11 +615,12 @@ class AccessTokenClaims:
     exp: int = 0
     iat: int = 0
     sub: str = ""
+    sid: str = ""
     auth_method: str = "email"
     email_verified: bool = False
 
     def as_log_dict(self) -> dict[str, str]:
-        return {"email": self.email, "company": self.company, "sub": self.sub}
+        return {"email": self.email, "company": self.company, "sub": self.sub, "sid": self.sid}
 
 
 def issue_access_token(
@@ -630,9 +631,12 @@ def issue_access_token(
     scope: str = "mcp",
     ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS,
     sub: str | None = None,
+    sid: str | None = None,
     auth_method: str = "email",
     email_verified: bool = False,
 ) -> tuple[str, AccessTokenClaims]:
+    from .state import new_oauth_sid
+
     now = int(time.time())
     normalized = normalize_email(email)
     method = (auth_method or "email").strip().lower() or "email"
@@ -640,6 +644,11 @@ def issue_access_token(
     subject = (sub or "").strip() or (
         normalized if method == "github" else _default_email_subject(normalized)
     )
+    # Each token issuance gets a unique sid. Session binding uses sid only, so a
+    # separate sign-in that types the same email cannot reuse another mcp-session-id.
+    sign_in_id = (sid or "").strip() or new_oauth_sid()
+    if not sign_in_id.startswith("sid:"):
+        sign_in_id = f"sid:{sign_in_id}"
     claims = AccessTokenClaims(
         email=normalized,
         company=company.strip(),
@@ -648,6 +657,7 @@ def issue_access_token(
         exp=now + int(ttl_seconds),
         iat=now,
         sub=subject,
+        sid=sign_in_id,
         auth_method=method,
         email_verified=verified,
     )
@@ -659,6 +669,7 @@ def issue_access_token(
         "exp": claims.exp,
         "iat": claims.iat,
         "sub": claims.sub,
+        "sid": claims.sid,
         "auth_method": claims.auth_method,
         "email_verified": claims.email_verified,
         "iss": issuer_url(),
@@ -691,6 +702,10 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
         raw_sub = str(payload.get("sub") or "").strip()
         if not raw_sub:
             raw_sub = email if method == "github" else _default_email_subject(email)
+        raw_sid = str(payload.get("sid") or "").strip()
+        # Tokens minted before sid existed cannot bind sessions (fail closed).
+        if raw_sid and not raw_sid.startswith("sid:"):
+            raw_sid = f"sid:{raw_sid}"
         return AccessTokenClaims(
             email=email,
             company=company,
@@ -699,6 +714,7 @@ def verify_access_token(token: str) -> AccessTokenClaims | None:
             exp=exp,
             iat=int(payload.get("iat") or 0),
             sub=raw_sub,
+            sid=raw_sid,
             auth_method=method,
             email_verified=verified,
         )

@@ -20,6 +20,27 @@ def test_parse_owner_repo_rejects_invalid():
         parse_owner_repo("not-a-repo")
 
 
+def test_parse_owner_repo_rejects_dot_and_dotdot():
+    from codebase_diagnostics_mcp.github_client import validate_owner_repo, validate_ref
+
+    for bad in ("../widgets", "acme/..", "./.", "../.."):
+        with pytest.raises(GitHubError) as exc:
+            parse_owner_repo(bad)
+        assert ".." not in str(exc.value) or "Invalid" in str(exc.value)
+        # Never reflect the raw attacker-controlled identifier.
+        assert bad not in str(exc.value)
+
+    with pytest.raises(GitHubError):
+        validate_owner_repo("..", "widgets")
+    with pytest.raises(GitHubError):
+        validate_owner_repo("acme", ".")
+
+    with pytest.raises(GitHubError) as ref_exc:
+        validate_ref("feat/../../etc/passwd", required=True)
+    assert "passwd" not in str(ref_exc.value)
+    assert "<script>" not in str(ref_exc.value)
+
+
 def test_get_repo_and_tree_and_file():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/acme/widgets":

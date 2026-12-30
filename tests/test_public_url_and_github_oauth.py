@@ -520,11 +520,12 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
     assert meta["has_token"] is True
     assert "gho_" not in json.dumps(meta)
 
-    # Session-bound usage: tools resolve OAuth token via github:<id> subject only.
+    # Session-bound usage: tools resolve OAuth token via github:<id> principal only.
     state.set_current_session("sess-gh-oauth")
     sess = state.get_session()
     sess.oauth_email = "eng@acme.io"
-    sess.oauth_sub = "github:1"
+    sess.oauth_sub = "sid:test-github-sign-in"
+    sess.oauth_principal = "github:1"
     client = client_from_session()
     assert client.token == "gho_test_access_token_secret"
     # Exercise a GET through MockTransport via sync client — rebuild with transport.
@@ -584,24 +585,30 @@ def test_email_sign_in_cannot_use_github_token_for_same_email(
 
     # Email-form MCP session with the same address cannot inherit the GitHub token.
     state.set_current_session("sess-email-collision")
+    email_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "sess-email-collision",
+        sid=email_sid,
         sub=state.email_oauth_subject("shared@acme.io"),
         email="shared@acme.io",
     )
     sess = state.get_session()
-    assert sess.oauth_sub == "email:shared@acme.io"
+    assert sess.oauth_sub == email_sid
+    assert sess.oauth_principal == "email:shared@acme.io"
     assert sess.oauth_email == "shared@acme.io"
     client = client_from_session()
     assert client.token is None
 
-    # GitHub-authenticated session still resolves by stable user id.
+    # GitHub-authenticated session still resolves by stable user id principal.
     state.set_current_session("sess-github-ok")
+    gh_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "sess-github-ok",
+        sid=gh_sid,
         sub=state.github_oauth_subject(42),
         email="shared@acme.io",
     )
+    assert state.get_session().oauth_principal == "github:42"
     assert client_from_session().token == "gho_secret_for_github_user"
 
 
