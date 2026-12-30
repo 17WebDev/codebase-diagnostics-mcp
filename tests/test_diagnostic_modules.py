@@ -40,7 +40,7 @@ def test_run_tech_due_diligence(mock_github):
     summary = result["summary"]
     assert summary["ok"] is True
     assert summary["framing"] == "Plug-In Readiness & Inheritance Liability"
-    assert summary["license_spdx"] == "MIT"
+    assert "MIT" in str(summary["license_spdx"])
     assert "plugin_readiness_score" in summary
     assert "inheritance_liability_score" in summary
 
@@ -81,7 +81,9 @@ def test_inventory_tech_stack(mock_github):
     result = inventory_tech_stack("acme", "widgets")
     summary = result["summary"]
     assert summary["ok"] is True
-    assert summary["languages"]["Python"] == 1000
+    # Language names are GitHub-derived keys — marked untrusted but readable.
+    lang_hits = [v for k, v in summary["languages"].items() if "Python" in k]
+    assert lang_hits == [1000]
     assert "docker" in summary["cloud_infra"] or "github_actions" in summary["cloud_infra"]
     assert summary["manifests"]
     assert isinstance(summary["key_dependencies"], list)

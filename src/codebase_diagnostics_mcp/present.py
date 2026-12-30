@@ -7,6 +7,12 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 
 from .ui import DASHBOARD_URI
+from .untrusted import (
+    UNTRUSTED_DATA_INSTRUCTION,
+    escape_for_code_span,
+    escape_for_markdown,
+    sanitize_untrusted,
+)
 
 _MAX_FINDINGS = 50
 
@@ -21,8 +27,11 @@ RESULT_META = {
 
 
 def _escape_md(text: Any) -> str:
-    s = "" if text is None else str(text)
-    return s.replace("|", "\\|").replace("\n", " ")
+    return escape_for_markdown(text)
+
+
+def _escape_code(text: Any) -> str:
+    return escape_for_code_span(text)
 
 
 def _severity_rank(sev: str) -> int:
@@ -41,12 +50,14 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
     items.sort(key=lambda f: (_severity_rank(f.get("severity", "")), f.get("title") or ""))
     compact: list[dict[str, Any]] = []
     for f in items[:limit]:
+        resource = f.get("resource") or f.get("path")
+        title = f.get("title")
         compact.append(
             {
                 "severity": f.get("severity"),
-                "title": f.get("title"),
+                "title": sanitize_untrusted(title) if title is not None else title,
                 "category": f.get("category"),
-                "resource": f.get("resource") or f.get("path"),
+                "resource": sanitize_untrusted(resource) if resource is not None else None,
                 "recommendation": (f.get("recommendation") or "")[:240] or None,
             }
         )
@@ -59,7 +70,7 @@ def _findings_table(findings: list[dict[str, Any]]) -> list[str]:
     lines = ["| Severity | Title | Path |", "|---|---|---|"]
     for f in findings[:25]:
         lines.append(
-            f"| {_escape_md(f.get('severity'))} | {_escape_md(f.get('title'))} | `{_escape_md(f.get('resource') or '')}` |"
+            f"| {_escape_md(f.get('severity'))} | {_escape_md(f.get('title'))} | `{_escape_code(f.get('resource') or '')}` |"
         )
     lines.append("")
     return lines
@@ -83,9 +94,10 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
         "report": "Executive Report",
     }.get(kind, kind.replace("_", " ").title())
 
-    lines = [f"## {title}", ""]
+    lines = [f"## {title}", "", f"_{UNTRUSTED_DATA_INSTRUCTION}_", ""]
     if summary.get("full_name") or summary.get("repository"):
-        lines.append(f"Repository: `{summary.get('full_name') or summary.get('repository')}`")
+        repo_label = summary.get("full_name") or summary.get("repository")
+        lines.append(f"Repository: `{_escape_code(sanitize_untrusted(repo_label))}`")
         lines.append("")
 
     interesting = [
@@ -119,7 +131,7 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
         lines.append("### Key signals")
         lines.append("")
         for k, v in interesting[:16]:
-            lines.append(f"- **{k}**: `{_escape_md(v)}`")
+            lines.append(f"- **{k}**: `{_escape_code(v)}`")
         lines.append("")
 
     if kind == "report" and summary.get("content"):
