@@ -59,21 +59,151 @@ from .security import (
 logger = logging.getLogger(__name__)
 
 # Restrictive headers for /oauth/authorize HTML responses (reflected-XSS defense in depth).
-AUTHORIZE_SECURITY_HEADERS: dict[str, str] = {
-    "Content-Security-Policy": (
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
-        "frame-ancestors 'none'; base-uri 'none'"
-    ),
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "no-store",
-    "Referrer-Policy": "no-referrer",
-}
+# Keep form-action 'self' — never widen to wildcards. Success navigations that must leave
+# this origin use a same-origin 200 continue page (see render_continue_navigation_page)
+# so Chrome's form-action redirect-chain enforcement does not block GitHub or the
+# MCP client's redirect_uri.
+
+
+def authorize_csp(*, script_nonce: str | None = None) -> str:
+    """Build the authorize-flow Content-Security-Policy.
+
+    ``script_nonce`` is only set on the continue-navigation interstitial, which needs
+    a single nonce-gated script to start a fresh top-level navigation.
+    """
+    parts = ["default-src 'none'", "style-src 'unsafe-inline'"]
+    if script_nonce:
+        parts.append(f"script-src 'nonce-{script_nonce}'")
+    parts.extend(["form-action 'self'", "frame-ancestors 'none'", "base-uri 'none'"])
+    return "; ".join(parts)
+
+
+def authorize_security_headers(*, script_nonce: str | None = None) -> dict[str, str]:
+    return {
+        "Content-Security-Policy": authorize_csp(script_nonce=script_nonce),
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+# Default headers for authorize / error HTML (no inline scripts).
+AUTHORIZE_SECURITY_HEADERS: dict[str, str] = authorize_security_headers()
 
 
 def html_escape(value: str | None) -> str:
     """Escape for HTML text and attribute contexts (always quote-escapes)."""
     return html.escape("" if value is None else str(value), quote=True)
+
+
+_BLOCKED_CONTINUE_SCHEMES = frozenset(
+    {"", "javascript", "data", "vbscript", "blob", "file", "about"}
+)
+
+
+def is_safe_continue_url(url: str) -> bool:
+    """Reject dangerous schemes; allow http(s) and registered custom-scheme redirects."""
+    if not url or len(url) > 8192 or "\x00" in url or "\n" in url or "\r" in url:
+        return False
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in _BLOCKED_CONTINUE_SCHEMES:
+        return False
+    if scheme in {"http", "https"}:
+        return bool(parsed.netloc)
+    # Custom schemes (e.g. cursor://…) — require a non-empty scheme-specific part.
+    return bool(parsed.netloc or parsed.path)
+
+
+def render_continue_navigation_page(
+    destination_url: str,
+    *,
+    heading: str = "Continuing authorization",
+    message: str = "Continue to complete authorization.",
+    link_text: str = "Continue",
+) -> tuple[str, dict[str, str]]:
+    """Same-origin 200 HTML that starts a *fresh* top-level navigation.
+
+    Chrome applies CSP ``form-action`` to the entire redirect chain after a form
+    POST. Returning 302 from ``/oauth/github/start`` (to github.com) or from
+    email authorize success (to the MCP client ``redirect_uri``) is therefore
+    blocked when the authorize page sets ``form-action 'self'``.
+
+    This page completes the form navigation on ``'self'`` with HTTP 200, then
+    navigates via nonce-gated ``location.replace``, ``meta refresh``, and a
+    normal link fallback (works with JavaScript disabled). No secrets are
+    embedded beyond the already-issued OAuth redirect URL.
+    """
+    if not is_safe_continue_url(destination_url):
+        raise ValueError("Refusing continue navigation to an unsafe URL")
+
+    nonce = secrets.token_urlsafe(18)
+    safe_href = html_escape(destination_url)
+    safe_heading = html_escape(heading)
+    safe_message = html_escape(message)
+    safe_link = html_escape(link_text)
+    # JSON string literal is safe inside a nonce-gated script (no </script> breakout).
+    js_url = json.dumps(destination_url)
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="0;url={safe_href}" />
+  <title>{safe_heading} | OneSeven Tech</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      background: #07080c; color: #f4f5f7; padding: 32px 16px;
+    }}
+    .card {{
+      max-width: 440px; width: 100%; background: #12141c; border: 1px solid #2a2f3d;
+      border-radius: 16px; padding: 28px; box-shadow: 0 24px 80px rgba(0,0,0,0.45);
+      text-align: center;
+    }}
+    .brand {{ font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #60f4d0; font-weight: 600; }}
+    h1 {{ margin: 14px 0 8px; font-size: 22px; }}
+    p {{ margin: 0 0 18px; color: #9aa3b5; font-size: 14px; line-height: 1.5; }}
+    a#continue-link {{
+      display: inline-block; color: #fff; text-decoration: none;
+      background: linear-gradient(90deg, #6c80fc, #4f63e0); border-radius: 999px;
+      padding: 12px 22px; font-size: 15px; font-weight: 650;
+    }}
+  </style>
+  <script nonce="{html_escape(nonce)}">
+    location.replace({js_url});
+  </script>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">OneSeven Tech</div>
+    <h1>{safe_heading}</h1>
+    <p>{safe_message}</p>
+    <p><a id="continue-link" rel="noopener" href="{safe_href}">{safe_link}</a></p>
+  </main>
+</body>
+</html>"""
+    return html_doc, authorize_security_headers(script_nonce=nonce)
+
+
+def continue_navigation_url_from_html(html_doc: str) -> str | None:
+    """Extract the continue-link href from a continue-navigation page (tests/helpers)."""
+    match = re.search(
+        r'<a\s+[^>]*id="continue-link"[^>]*href="([^"]+)"',
+        html_doc,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        match = re.search(
+            r'<a\s+[^>]*href="([^"]+)"[^>]*id="continue-link"',
+            html_doc,
+            flags=re.IGNORECASE,
+        )
+    if not match:
+        return None
+    return html.unescape(match.group(1))
 
 
 DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"

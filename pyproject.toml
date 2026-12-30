@@ -41,6 +41,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyyaml>=6"]
+browser = ["playwright>=1.40"]
 
 [project.scripts]
 codebase-diagnostics-mcp = "codebase_diagnostics_mcp.server:main"

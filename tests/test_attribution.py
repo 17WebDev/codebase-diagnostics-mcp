@@ -87,6 +87,17 @@ def _request(
     )
 
 
+def _success_redirect_url(resp) -> str:
+    """Authorize/GitHub-start success is a 200 continue page (CSP form-action safe)."""
+    if resp.status_code in (302, 303, 307):
+        return resp.headers["location"]
+    assert resp.status_code == 200, getattr(resp, "body", resp)
+    body = resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else str(resp.body)
+    url = oauth.continue_navigation_url_from_html(body)
+    assert url, f"missing continue-link in response: {body[:500]}"
+    return url
+
+
 def _csrf_bits() -> tuple[list[tuple[bytes, bytes]], str]:
     token = secrets.token_urlsafe(32)
     return [(b"cookie", f"{CSRF_COOKIE_NAME}={token}".encode("ascii"))], f"&{CSRF_FORM_FIELD}={token}"
@@ -487,7 +498,7 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
             )
         )
     )
-    assert resp.status_code == 302, resp.body
+    _success_redirect_url(resp)
     body = captured["body"]
     assert body["email"] == "ops@oneseventech.com"
     assert body["company"] == "OneSeven Tech"
@@ -558,7 +569,7 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
             )
         )
     )
-    assert resp.status_code == 302
+    _success_redirect_url(resp)
     assert len(calls) == 1
     assert calls[0]["sent"] is False
     assert calls[0]["skipped"] is True
