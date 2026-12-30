@@ -6,7 +6,9 @@ Skipped automatically when Playwright / Chromium is not installed so normal
 
 from __future__ import annotations
 
+import html
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -123,12 +125,22 @@ class ClientCatcher:
 
     def app(self) -> Starlette:
         async def callback(request: Request) -> Response:
+            # Escape reflected path/query so breakout probes are not re-injected here.
+            path = html.escape(request.url.path, quote=True)
+            qs = html.escape(request.url.query, quote=True)
             return HTMLResponse(
                 f"<html><body><h1 id='client-ok'>client-callback</h1>"
-                f"<pre id='qs'>{request.url.query}</pre></body></html>"
+                f"<pre id='path'>{path}</pre>"
+                f"<pre id='qs'>{qs}</pre></body></html>"
             )
 
-        return Starlette(routes=[Route("/callback", callback, methods=["GET"])])
+        # Catch-all so crafted loopback paths (e.g. script-breakout probes) still land.
+        return Starlette(
+            routes=[
+                Route("/callback", callback, methods=["GET"]),
+                Route("/{path:path}", callback, methods=["GET"]),
+            ]
+        )
 
 
 class _Server:
@@ -514,3 +526,65 @@ def test_browser_old_main_302_blocked_by_csp(browser_module, oauth_browser_env):
             os.environ.pop("MCP_PUBLIC_BASE_URL", None)
         else:
             os.environ["MCP_PUBLIC_BASE_URL"] = prev_public
+
+
+def test_browser_email_continue_page_blocks_script_breakout_redirect_uri(
+    browser_module, oauth_browser_env, monkeypatch
+):
+    """Crafted redirect_uri must not inject DOM; browser still reaches loopback path."""
+    env = oauth_browser_env
+    monkeypatch.setattr(
+        oauth,
+        "forward_oauth_lead_async",
+        lambda *a, **k: _async_ok(),
+    )
+    monkeypatch.setattr(
+        oauth,
+        "forward_instantly_lead_async",
+        lambda *a, **k: _async_skip(),
+    )
+
+    crafted = f"{env['client_base']}/cb/</script><h1 id=inj>INJ</h1>"
+    reg = _register(env, redirect_uri=crafted)
+    _, challenge = _pkce()
+    url = _authorize_url(
+        {**env, "redirect_uri": crafted},
+        reg,
+        challenge,
+        state="breakout",
+    )
+
+    context = browser_module.new_context(ignore_https_errors=True)
+    page = context.new_page()
+    # Catch even a brief injected #inj on the continue page before navigation.
+    page.add_init_script(
+        """
+        window.__injSeen = false;
+        const note = () => { if (document.getElementById('inj')) window.__injSeen = true; };
+        new MutationObserver(note).observe(document.documentElement, {
+          subtree: true, childList: true, attributes: true
+        });
+        document.addEventListener('DOMContentLoaded', note);
+        """
+    )
+    page.goto(url, wait_until="networkidle")
+    page.fill("#email", "ops@acme.io")
+    page.fill("#company", "Acme")
+    page.locator('form[action="/oauth/authorize"] button[type="submit"]').click()
+    page.wait_for_selector("#client-ok", timeout=15000)
+
+    assert page.locator("#inj").count() == 0
+    assert page.evaluate("window.__injSeen") is False
+    assert all("INJ" not in (t or "") for t in page.locator("h1").all_text_contents())
+    # Landed on the intended loopback path (browser may percent-encode segments).
+    assert page.url.startswith(f"{env['client_base']}/cb/")
+    assert "code=" in page.url
+    context.close()
+
+
+async def _async_ok(*_a, **_k):
+    return {"sent": True, "status": 200}
+
+
+async def _async_skip(*_a, **_k):
+    return {"sent": False, "skipped": True, "reason": "test"}

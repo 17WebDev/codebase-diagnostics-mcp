@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
 from codebase_diagnostics_mcp import oauth
+
+
+def _location_replace_js_literal(html: str) -> str:
+    match = re.search(r"location\.replace\((.*?)\);\s*</script>", html, flags=re.DOTALL)
+    assert match, "missing location.replace(...) script"
+    return match.group(1)
 
 
 def test_authorize_csp_keeps_form_action_self_without_wildcards() -> None:
@@ -73,3 +80,35 @@ def test_is_safe_continue_url() -> None:
     assert oauth.is_safe_continue_url("cursor://anysphere.cursor-mcp/oauth/callback")
     assert not oauth.is_safe_continue_url("javascript:alert(1)")
     assert not oauth.is_safe_continue_url("/oauth/authorize")
+
+
+@pytest.mark.parametrize(
+    "destination_url",
+    [
+        "http://127.0.0.1:5555/cb/</script><h1 id=inj>INJ</h1>",
+        "http://127.0.0.1:5555/cb/</ScRiPt><h1 id=inj>INJ</h1>",
+        "http://127.0.0.1:5555/cb?a=1&b=2</script><h1 id=inj>INJ</h1>",
+    ],
+)
+def test_continue_page_escapes_script_breakout_in_js_string(destination_url: str) -> None:
+    """json.dumps alone is not enough inside <script>; escape <>& and U+2028/U+2029."""
+    html, _headers = oauth.render_continue_navigation_page(destination_url)
+
+    # No raw breakout markup (entity-escaped copies inside href/meta are fine).
+    assert "<h1 id=inj>" not in html
+    assert '<h1 id="inj">' not in html
+    assert re.search(r"<h1\b[^>]*\bid\s*=\s*['\"]?inj\b", html, flags=re.IGNORECASE) is None
+    assert re.search(r"</script\s*>\s*<h1\b", html, flags=re.IGNORECASE) is None
+    assert len(re.findall(r"<script\b", html, flags=re.IGNORECASE)) == 1
+
+    literal = _location_replace_js_literal(html)
+    assert "<" not in literal
+    assert ">" not in literal
+    if "&" in destination_url:
+        assert "\\u0026" in literal
+        assert "&" not in literal
+    assert "\\u003c" in literal
+    assert "\\u003e" in literal
+    decoded = json.loads(literal)
+    assert decoded == destination_url
+    assert oauth.continue_navigation_url_from_html(html) == destination_url

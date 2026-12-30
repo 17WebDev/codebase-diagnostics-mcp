@@ -116,6 +116,25 @@ def is_safe_continue_url(url: str) -> bool:
     return bool(parsed.netloc or parsed.path)
 
 
+def js_string_literal_for_script(value: str) -> str:
+    """JSON-encode ``value`` for embedding inside an HTML ``<script>`` element.
+
+    ``json.dumps`` alone does **not** escape ``<`` / ``>`` / ``&``, so a URL
+    containing ``</script>`` would close the script element and allow raw markup
+    injection. After ``json.dumps``, escape ``<``, ``>``, ``&``, U+2028, and
+    U+2029 as ``\\uXXXX`` so the JS string still decodes to the exact original
+    URL while remaining safe in HTML script text.
+    """
+    encoded = json.dumps(value)
+    return (
+        encoded.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def render_continue_navigation_page(
     destination_url: str,
     *,
@@ -143,8 +162,8 @@ def render_continue_navigation_page(
     safe_heading = html_escape(heading)
     safe_message = html_escape(message)
     safe_link = html_escape(link_text)
-    # JSON string literal is safe inside a nonce-gated script (no </script> breakout).
-    js_url = json.dumps(destination_url)
+    # Escape after json.dumps so </script> (any case) cannot break out of <script>.
+    js_url = js_string_literal_for_script(destination_url)
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
