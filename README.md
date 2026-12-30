@@ -47,16 +47,17 @@ Both email-for-key (`POST /api/keys`) and OAuth flows capture Referer, UTM param
 
 ### CRM webhook (`ONESEVEN_LEAD_WEBHOOK_URL`)
 
-Set this on the hosted service so production signups reach the OneSeven CRM:
+Set this on the hosted service so production signups reach the OneSeven CRM. **Required** — unset or blank means leads are not sent (no live fallback):
 
 ```bash
 ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads
 ```
 
 - Must be `https://` (non-HTTPS values are refused).
-- If unset, the process falls back to the same production URL above; set it explicitly at release so the destination is intentional.
+- Unset or blank: signup still succeeds; one warning is logged (no personal data); nothing is POSTed.
 - Payload fields: `email`, `company`, `source` (`"Codebase Diagnostics MCP"`), optional `page` / `notes` (and OAuth extras such as `email_domain_type`, `tags`). **No secrets, MCP keys, or tokens** are included.
-- Forwards use a short timeout (~5s). CRM slow/down never fails signup; failures are logged without email/company.
+- Forwards use a short timeout (~5s) on the request path so CRM slow/down never fails signup. Timeouts, HTTP 429, and 5xx get a small bounded **background retry** (respects `Retry-After` within a cap; does not retry other 4xx; does not follow redirects; queue is bounded). **Retries are in-memory and lost on process restart.**
+- Logs use a random `event_id`, route, outcome, and company-vs-personal email type — never the key, email, company, or personalized URLs.
 - Personal / disposable emails skip CRM and Instantly.
 
 Optional Instantly: `INSTANTLY_API_KEY`, `INSTANTLY_CAMPAIGN_ID`.
@@ -67,8 +68,8 @@ Hardening includes CSRF, honeypot, rate limits, 8 KB body caps, security headers
 
 Do **not** change production settings from CI. At release, set on the Render (or host) service:
 
-1. `ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads`
-2. Confirm `MCP_KEY_SECRET` remains set (signing; never sent in lead payloads)
+1. `ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads` (must be set explicitly)
+2. Confirm `MCP_KEY_SECRET` remains set (signing; never sent in lead payloads or logs)
 3. Optional: `INSTANTLY_API_KEY` + `INSTANTLY_CAMPAIGN_ID` if Instantly sync is desired
 4. Redeploy / restart the service after setting the env var
 5. Smoke-test one work-email signup and confirm a lead appears in ost-crm

@@ -10,6 +10,7 @@ import pytest
 
 from codebase_diagnostics_mcp import oauth, state
 from codebase_diagnostics_mcp.keys import reset_for_tests as reset_keys
+from codebase_diagnostics_mcp.lead_delivery import reset_lead_delivery_for_tests
 from codebase_diagnostics_mcp.security import reset_rate_limiters_for_tests
 
 # Never blank and never the live CRM — closed local port so accidental POSTs fail fast.
@@ -25,11 +26,13 @@ def _reset_stores(monkeypatch: pytest.MonkeyPatch):
     oauth.reset_oauth_state_for_tests()
     reset_keys()
     reset_rate_limiters_for_tests()
+    reset_lead_delivery_for_tests()
     yield
     state.reset_sessions_for_tests()
     oauth.reset_oauth_state_for_tests()
     reset_keys()
     reset_rate_limiters_for_tests()
+    reset_lead_delivery_for_tests()
 
 
 def _json_response(data: Any, status_code: int = 200) -> httpx.Response:

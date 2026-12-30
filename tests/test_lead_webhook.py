@@ -131,10 +131,14 @@ def test_api_keys_succeeds_when_crm_down(client: TestClient, monkeypatch: pytest
 def test_forward_lead_failure_logs_without_personal_data(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
-        raise TimeoutError("slow crm")
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json", fake_post)
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        return LeadPostResult(
+            sent=False, reason="Webhook failed (TimeoutError).", retryable=True
+        )
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json", fake_post)
     with caplog.at_level(logging.WARNING, logger="codebase_diagnostics_mcp.keys"):
         result = keys.forward_lead(
             email="alex@example-corp.com",
@@ -144,7 +148,6 @@ def test_forward_lead_failure_logs_without_personal_data(
     assert result["sent"] is False
     joined = " ".join(r.getMessage() for r in caplog.records)
     assert "lead_webhook_failed" in joined
-    assert "TimeoutError" in joined or "error_type=TimeoutError" in joined
     assert "alex@example-corp.com" not in joined
     assert "Example Corp" not in joined
 
@@ -152,10 +155,18 @@ def test_forward_lead_failure_logs_without_personal_data(
 def test_forward_oauth_lead_http_failure_logs_without_personal_data(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
-        return 503, b'{"error":"unavailable"}'
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", fake_post)
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        return LeadPostResult(
+            sent=False,
+            status=503,
+            reason="Webhook HTTP 503",
+            retryable=True,
+            raw=b'{"error":"unavailable"}',
+        )
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_post)
     with caplog.at_level(logging.WARNING, logger="codebase_diagnostics_mcp.oauth"):
         result = oauth.forward_oauth_lead("alex@example-corp.com", "Example Corp")
     assert result["sent"] is False

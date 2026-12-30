@@ -34,20 +34,28 @@ from .attribution import (
     attribution_source_page,
     merge_notes,
 )
+from .lead_delivery import (
+    INTENDED_LEAD_WEBHOOK_URL,
+    maybe_enqueue_from_result,
+    new_event_id,
+    post_lead_json,
+    post_lead_json_async,
+    privacy_log_event,
+    resolve_lead_webhook_url,
+)
 from .security import (
     DEFAULT_MAX_ISSUED_KEYS,
     DEFAULT_MAX_SESSION_TO_KEY,
     WEBHOOK_TIMEOUT_SECONDS,
     BoundedLRU,
-    http_post_json,
-    http_post_json_async,
     is_disposable_email,
     keys_honeypot_status,
     should_forward_lead_webhook,
     _env_int,
 )
 
-DEFAULT_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
+# Documented production CRM URL — never used as an implicit send fallback.
+DEFAULT_LEAD_WEBHOOK_URL = INTENDED_LEAD_WEBHOOK_URL
 LEAD_SOURCE = "Codebase Diagnostics MCP"
 LEAD_FORWARD_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 # Fields allowed on the CRM JSON body — never include tokens, secrets, or keys.
@@ -168,6 +176,18 @@ def is_personal_email(email: str) -> bool:
     return parts[1] in PERSONAL_EMAIL_DOMAINS
 
 
+def email_domain_type_label(email: str) -> str:
+    """Company vs personal classification for privacy-safe logs (never the address)."""
+    email = (email or "").strip().lower()
+    if not email or not EMAIL_RE.match(email):
+        return "Invalid"
+    if is_disposable_email(email):
+        return "Disposable"
+    if is_personal_email(email):
+        return "Personal Email"
+    return "Company Domain"
+
+
 def is_work_email(email: str) -> bool:
     email = (email or "").strip().lower()
     if not email or not EMAIL_RE.match(email):
@@ -257,12 +277,13 @@ def issue_key(
     with _lock:
         _issued[key] = record
 
-    log_event({
+    # Never log the key, email, company, or personalized mcp_url.
+    privacy_log_event({
         "event": "mcp_key_issued",
-        "key": key,
-        "email": email,
-        "company": company,
-        "page": page or None,
+        "event_id": new_event_id(),
+        "route": "/api/keys",
+        "outcome": "issued",
+        "email_domain_type": email_domain_type_label(email),
         "qa": qa,
         "lead_forwarded": lead_forwarded,
         **({"forward_error": forward_error} if forward_error else {}),
@@ -312,19 +333,23 @@ def email_key_lead_payload(
     return payload
 
 
-def _lead_webhook_url() -> str:
-    """Resolve CRM webhook URL from env, falling back to the production default."""
-    return os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL") or DEFAULT_LEAD_WEBHOOK_URL
-
-
-def _log_lead_forward_failure(*, status: int | None = None, exc_type: str | None = None) -> None:
+def _log_lead_forward_failure(
+    *,
+    event_id: str,
+    status: int | None = None,
+    exc_type: str | None = None,
+) -> None:
     """Log CRM forward failures without email, company, or other personal data."""
     if exc_type:
-        logger.warning("lead_webhook_failed error_type=%s", exc_type)
+        logger.warning(
+            "lead_webhook_failed event_id=%s error_type=%s", event_id, exc_type
+        )
     elif status is not None:
-        logger.warning("lead_webhook_failed http_status=%s", status)
+        logger.warning(
+            "lead_webhook_failed event_id=%s http_status=%s", event_id, status
+        )
     else:
-        logger.warning("lead_webhook_failed")
+        logger.warning("lead_webhook_failed event_id=%s", event_id)
 
 
 def forward_lead(
@@ -335,29 +360,31 @@ def forward_lead(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """POST one email-for-key lead to the CRM (sync, short timeout). Failures never raise."""
+    event_id = new_event_id()
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-    url = _lead_webhook_url()
+    url = resolve_lead_webhook_url()
+    if url is None:
+        return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
     if not str(url).startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+        return {"sent": False, "reason": "Lead webhook must use HTTPS.", "event_id": event_id}
     payload = email_key_lead_payload(
         email=email, company=company, page=page, attribution=attribution
     )
-    try:
-        status, _raw = http_post_json(
-            url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
-        )
-        if 200 <= status < 300:
-            return {"sent": True, "status": status, "payload": payload}
-        _log_lead_forward_failure(status=status)
-        return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
-    except Exception as exc:
-        _log_lead_forward_failure(exc_type=type(exc).__name__)
-        return {
-            "sent": False,
-            "reason": f"Webhook failed ({type(exc).__name__}).",
-            "payload": payload,
-        }
+    result = post_lead_json(url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS)
+    if result.sent:
+        return {"sent": True, "status": result.status, "payload": payload, "event_id": event_id}
+    if result.status is not None:
+        _log_lead_forward_failure(event_id=event_id, status=result.status)
+    else:
+        _log_lead_forward_failure(event_id=event_id, exc_type="transport")
+    maybe_enqueue_from_result(url, payload, result, event_id=event_id)
+    return {
+        "sent": False,
+        "reason": result.reason or "Webhook failed.",
+        "payload": payload,
+        "event_id": event_id,
+    }
 
 
 async def forward_lead_async(
@@ -368,29 +395,31 @@ async def forward_lead_async(
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
     """CRM forward for /api/keys with a short timeout; never raises into the signup path."""
+    event_id = new_event_id()
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
         return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
-    url = _lead_webhook_url()
+    url = resolve_lead_webhook_url()
+    if url is None:
+        return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
     if not str(url).startswith("https://"):
-        return {"sent": False, "reason": "Lead webhook must use HTTPS."}
+        return {"sent": False, "reason": "Lead webhook must use HTTPS.", "event_id": event_id}
     payload = email_key_lead_payload(
         email=email, company=company, page=page, attribution=attribution
     )
-    try:
-        status, _raw = await http_post_json_async(
-            url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS
-        )
-        if 200 <= status < 300:
-            return {"sent": True, "status": status, "payload": payload}
-        _log_lead_forward_failure(status=status)
-        return {"sent": False, "reason": f"Webhook HTTP {status}", "payload": payload}
-    except Exception as exc:
-        _log_lead_forward_failure(exc_type=type(exc).__name__)
-        return {
-            "sent": False,
-            "reason": f"Webhook failed ({type(exc).__name__}).",
-            "payload": payload,
-        }
+    result = await post_lead_json_async(url, payload, timeout=LEAD_FORWARD_TIMEOUT_SECONDS)
+    if result.sent:
+        return {"sent": True, "status": result.status, "payload": payload, "event_id": event_id}
+    if result.status is not None:
+        _log_lead_forward_failure(event_id=event_id, status=result.status)
+    else:
+        _log_lead_forward_failure(event_id=event_id, exc_type="transport")
+    maybe_enqueue_from_result(url, payload, result, event_id=event_id)
+    return {
+        "sent": False,
+        "reason": result.reason or "Webhook failed.",
+        "payload": payload,
+        "event_id": event_id,
+    }
 
 
 def get_key(key: str | None) -> IssuedKey | None:
@@ -453,24 +482,28 @@ def bind_request_key(request: Any, session_id: str | None = None) -> str | None:
 
 
 def log_tool_usage(tool: str) -> None:
-    """Log one JSON line for a tool call when a known key is in play. Never logs args."""
+    """Log one JSON line for a tool call when a known key is in play.
+
+    Never logs args, the key, email, company, or personalized URLs.
+    """
     key = current_key()
     if not key:
         return
     record = get_key(key)
-    log_event({
+    privacy_log_event({
         "event": "mcp_tool_usage",
+        "event_id": new_event_id(),
+        "route": "/mcp",
+        "outcome": "tool_call",
         "tool": tool,
-        "key": key,
-        "email": record.email if record else None,
-        "company": record.company if record else None,
+        "email_domain_type": email_domain_type_label(record.email) if record else None,
         "qa": record.qa if record else None,
     })
 
 
 def log_event(payload: dict[str, Any]) -> None:
-    line = json.dumps({"ts": time.time(), **payload}, default=str, separators=(",", ":"))
-    print(line, file=sys.stdout, flush=True)
+    """Structured JSON log helper — callers must not pass key/email/company."""
+    privacy_log_event(payload)
 
 
 def reset_for_tests() -> None:

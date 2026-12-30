@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 
 from ..models import Severity
 from ._common import (
@@ -50,6 +51,7 @@ PROSE_BASENAMES = frozenset(
 )
 
 # Manifests whose contents are structured dependency evidence.
+# All entries MUST be lowercase — compared via _basename_lower().
 DEP_MANIFEST_BASENAMES = frozenset(
     {
         "package.json",
@@ -58,16 +60,16 @@ DEP_MANIFEST_BASENAMES = frozenset(
         "pnpm-lock.yaml",
         "requirements.txt",
         "requirements-dev.txt",
-        "Pipfile",
-        "Pipfile.lock",
+        "pipfile",
+        "pipfile.lock",
         "poetry.lock",
         "pyproject.toml",
         "setup.py",
         "setup.cfg",
         "go.mod",
-        "Cargo.toml",
-        "Gemfile",
-        "Gemfile.lock",
+        "cargo.toml",
+        "gemfile",
+        "gemfile.lock",
         "pom.xml",
         "build.gradle",
         "build.gradle.kts",
@@ -75,6 +77,24 @@ DEP_MANIFEST_BASENAMES = frozenset(
         "composer.lock",
     }
 )
+
+# Infra files fetched for cloud/DB (and Dockerfile install) evidence — lowercase.
+INFRA_EVIDENCE_BASENAMES = frozenset(
+    {
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "render.yaml",
+        "netlify.toml",
+        "vercel.json",
+        "wrangler.toml",
+        "serverless.yml",
+        "serverless.yaml",
+    }
+)
+INFRA_EVIDENCE_SUFFIXES = (".tf", ".tfvars", ".hcl")
 
 # npm/PyPI/etc. package names that evidence a framework (exact match on dep name).
 FRAMEWORK_DEP_NAMES: dict[str, frozenset[str]] = {
@@ -118,6 +138,13 @@ FRAMEWORK_PATH_EVIDENCE: dict[str, tuple[str, ...]] = {
     "express": ("/node_modules/express/",),
 }
 
+# Config-file path fragments that alone identify an ambiguous framework.
+FRAMEWORK_CONFIG_PATH_OK: dict[str, tuple[str, ...]] = {
+    "nextjs": ("next.config.",),
+    "vue": ("vue.config.", "nuxt.config."),
+    "express": ("/node_modules/express/",),
+}
+
 # Short English tokens that must never match bare substring scans of prose.
 AMBIGUOUS_FRAMEWORKS = frozenset(
     {"express", "nextjs", "spring", "rails", "vue", "react"}
@@ -142,6 +169,14 @@ def _is_prose_path(path: str) -> bool:
 
 def _is_dep_manifest_path(path: str) -> bool:
     return _basename_lower(path) in DEP_MANIFEST_BASENAMES
+
+
+def _is_infra_evidence_path(path: str) -> bool:
+    lower = path.lower().replace("\\", "/")
+    base = lower.rsplit("/", 1)[-1]
+    if base in INFRA_EVIDENCE_BASENAMES:
+        return True
+    return any(lower.endswith(suf) for suf in INFRA_EVIDENCE_SUFFIXES)
 
 
 def _strip_code_comments(text: str, path: str) -> str:
@@ -215,22 +250,150 @@ def _package_names_from_requirements(text: str) -> set[str]:
     return names
 
 
+def _pep508_name(spec: str) -> str | None:
+    """Extract the distribution name from a PEP 508 requirement string."""
+    raw = (spec or "").strip()
+    if not raw or raw.startswith("#"):
+        return None
+    # Strip environment markers / extras: "fastapi>=1.0; python_version>='3.11'"
+    raw = raw.split(";", 1)[0].strip()
+    name = re.split(r"[<>=!~\s\[]", raw, maxsplit=1)[0].strip().strip("\"'")
+    return name.lower() if name else None
+
+
+def _collect_requirement_strings(value: object, out: set[str]) -> None:
+    if isinstance(value, str):
+        name = _pep508_name(value)
+        if name:
+            out.add(name)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_requirement_strings(item, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_requirement_strings(item, out)
+
+
 def _package_names_from_pyproject(text: str) -> set[str]:
+    """Parse pyproject.toml project / optional / dependency-group requirements.
+
+    Uses tomllib (stdlib on Python 3.11+). Broken TOML returns an empty set.
+    """
     names: set[str] = set()
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        return names
+    if not isinstance(data, dict):
+        return names
+
+    project = data.get("project")
+    if isinstance(project, dict):
+        _collect_requirement_strings(project.get("dependencies"), names)
+        optional = project.get("optional-dependencies")
+        if isinstance(optional, dict):
+            _collect_requirement_strings(optional, names)
+
+    # PEP 735 dependency-groups
+    groups = data.get("dependency-groups")
+    if isinstance(groups, dict):
+        _collect_requirement_strings(groups, names)
+
+    # Poetry
+    tool = data.get("tool")
+    if isinstance(tool, dict):
+        poetry = tool.get("poetry")
+        if isinstance(poetry, dict):
+            for key in ("dependencies", "dev-dependencies"):
+                block = poetry.get(key)
+                if isinstance(block, dict):
+                    for name in block:
+                        if isinstance(name, str) and name.lower() != "python":
+                            names.add(name.lower())
+            group = poetry.get("group")
+            if isinstance(group, dict):
+                for section in group.values():
+                    if isinstance(section, dict):
+                        deps = section.get("dependencies")
+                        if isinstance(deps, dict):
+                            for name in deps:
+                                if isinstance(name, str):
+                                    names.add(name.lower())
+    return names
+
+
+def _package_names_from_pipfile(text: str) -> set[str]:
+    """Parse Pipfile ``[packages]`` / ``[dev-packages]`` (TOML). Broken files → empty."""
+    names: set[str] = set()
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        return names
+    if not isinstance(data, dict):
+        return names
+    for section in ("packages", "dev-packages"):
+        block = data.get(section)
+        if isinstance(block, dict):
+            for name in block:
+                if isinstance(name, str):
+                    names.add(name.lower())
+    return names
+
+
+def _package_names_from_pipfile_lock(text: str) -> set[str]:
+    """Parse Pipfile.lock JSON ``default`` / ``develop`` package maps."""
+    names: set[str] = set()
+    try:
+        data = json.loads(text)
+    except Exception:
+        return names
+    if not isinstance(data, dict):
+        return names
+    for section in ("default", "develop"):
+        block = data.get(section)
+        if isinstance(block, dict):
+            for name in block:
+                if isinstance(name, str):
+                    names.add(name.lower())
+    return names
+
+
+def _package_names_from_dockerfile(text: str) -> set[str]:
+    """Extract package names from pip/npm/poetry install lines in a Dockerfile."""
+    names: set[str] = set()
+    # Drop comments so "# pip install express" does not count.
+    cleaned = re.sub(r"#.*?$", " ", text, flags=re.MULTILINE)
     for match in re.finditer(
-        r'^\s*["\']([A-Za-z0-9_.\-]+)["\']\s*([=>~!<]|$)',
-        text,
-        flags=re.MULTILINE,
+        r"(?:pip(?:3)?\s+install|python\s+-m\s+pip\s+install)\s+([^\n\\]+)",
+        cleaned,
+        flags=re.IGNORECASE,
     ):
-        names.add(match.group(1).lower())
+        for token in match.group(1).split():
+            if token.startswith("-"):
+                continue
+            name = _pep508_name(token)
+            if name:
+                names.add(name)
     for match in re.finditer(
-        r'^\s*([A-Za-z0-9_.\-]+)\s*=\s*["\']',
-        text,
-        flags=re.MULTILINE,
+        r"(?:npm\s+install|yarn\s+add|pnpm\s+add)\s+([^\n\\]+)",
+        cleaned,
+        flags=re.IGNORECASE,
     ):
-        key = match.group(1).lower()
-        if key not in {"name", "version", "description", "readme", "requires-python"}:
-            names.add(key)
+        for token in match.group(1).split():
+            if token.startswith("-"):
+                continue
+            names.add(token.strip("\"'").lower())
+    for match in re.finditer(
+        r"poetry\s+add\s+([^\n\\]+)",
+        cleaned,
+        flags=re.IGNORECASE,
+    ):
+        for token in match.group(1).split():
+            if token.startswith("-"):
+                continue
+            name = _pep508_name(token)
+            if name:
+                names.add(name)
     return names
 
 
@@ -337,7 +500,7 @@ def _package_names_from_lockfile(text: str, path: str) -> set[str]:
 
 
 def extract_dependency_names(path: str, text: str) -> set[str]:
-    """Return normalized dependency package names from a manifest file."""
+    """Return normalized dependency package names from a manifest or Dockerfile."""
     base = _basename_lower(path)
     if base == "package.json":
         return _package_names_from_package_json(text)
@@ -347,15 +510,19 @@ def extract_dependency_names(path: str, text: str) -> set[str]:
         return _package_names_from_requirements(text)
     if base == "pyproject.toml":
         return _package_names_from_pyproject(text)
-    if base in {"Pipfile", "Pipfile.lock", "poetry.lock"}:
+    if base == "pipfile":
+        return _package_names_from_pipfile(text)
+    if base == "pipfile.lock":
+        return _package_names_from_pipfile_lock(text)
+    if base == "poetry.lock":
         return _package_names_from_pyproject(text) | _package_names_from_requirements(text)
-    if base in {"Gemfile", "Gemfile.lock"}:
+    if base in {"gemfile", "gemfile.lock"}:
         return _package_names_from_gemfile(text)
     if base in {"composer.json", "composer.lock"}:
         return _package_names_from_composer(text)
     if base == "go.mod":
         return _package_names_from_go_mod(text)
-    if base == "Cargo.toml":
+    if base == "cargo.toml":
         return _package_names_from_cargo(text)
     if base == "pom.xml":
         return _package_names_from_pom(text)
@@ -363,6 +530,8 @@ def extract_dependency_names(path: str, text: str) -> set[str]:
         return _package_names_from_gradle(text)
     if base in {"setup.py", "setup.cfg"}:
         return _package_names_from_requirements(text) | _package_names_from_pyproject(text)
+    if base == "dockerfile":
+        return _package_names_from_dockerfile(text)
     return set()
 
 
@@ -437,6 +606,10 @@ def _dep_names_match_framework(dep_names: set[str], framework: str) -> bool:
     return False
 
 
+def _strip_hash_comments(text: str) -> str:
+    return re.sub(r"#.*?$", " ", text, flags=re.MULTILINE)
+
+
 def _detect_frameworks(
     paths: list[str],
     texts: dict[str, str],
@@ -452,7 +625,7 @@ def _detect_frameworks(
     for path, text in texts.items():
         if _is_prose_path(path):
             continue
-        if _is_dep_manifest_path(path):
+        if _is_dep_manifest_path(path) or _basename_lower(path) == "dockerfile":
             dep_names |= extract_dependency_names(path, text)
         elif is_source_file(path):
             source_texts.append((path, text))
@@ -465,35 +638,41 @@ def _detect_frameworks(
         if any(_source_has_framework_import(text, path, name) for path, text in source_texts):
             found.add(name)
             continue
-        # Path evidence only for non-ambiguous frameworks, or strong structural paths.
-        if _path_has_framework_evidence(paths_lower, name):
-            if name in AMBIGUOUS_FRAMEWORKS:
-                # Ambiguous names need deps or imports; path-only is too weak except
-                # for explicit node_modules/express style evidence already in the map.
-                if name == "express" and "/node_modules/express/" in paths_lower:
-                    found.add(name)
-                elif name != "express":
-                    # nextjs/react/vue/spring/rails: require deps or imports only.
-                    continue
-            else:
+        if not _path_has_framework_evidence(paths_lower, name):
+            continue
+        if name in AMBIGUOUS_FRAMEWORKS:
+            # Ambiguous names: allow only strong config/module path fragments.
+            if any(frag in paths_lower for frag in FRAMEWORK_CONFIG_PATH_OK.get(name, ())):
                 found.add(name)
+            continue
+        found.add(name)
     return sorted(found)
 
 
 def _evidence_texts_for_cloud_db(texts: dict[str, str]) -> str:
-    """Join non-prose file contents for DB/cloud heuristics."""
+    """Join non-prose structured file contents for DB/cloud heuristics (comments stripped)."""
     parts: list[str] = []
     for path, text in texts.items():
         if _is_prose_path(path):
             continue
-        parts.append(text.lower())
+        # Prefer infra + dep manifests; skip arbitrary source prose.
+        if not (
+            _is_dep_manifest_path(path)
+            or _is_infra_evidence_path(path)
+            or _basename_lower(path) == "dockerfile"
+        ):
+            continue
+        cleaned = _strip_hash_comments(text)
+        if _basename_lower(path).endswith((".yml", ".yaml", ".tf", ".tfvars", ".hcl")):
+            cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
+        parts.append(cleaned.lower())
     return "\n".join(parts)
 
 
 def _detect_from_paths_and_text(paths: list[str], texts: dict[str, str]) -> dict[str, list[str]]:
     """Detect frameworks (strict), databases, and cloud/infra from paths + file texts."""
     frameworks = _detect_frameworks(paths, texts)
-    # DB/cloud: path + non-prose text only (exclude LICENSE/README).
+    # DB/cloud: paths + structured infra/manifest contents (not LICENSE/README/comments).
     hay = "\n".join(p.lower() for p in paths) + "\n" + _evidence_texts_for_cloud_db(texts)
     databases = [name for name, keys in DB_HINTS.items() if any(k in hay for k in keys)]
     cloud = []
@@ -548,10 +727,19 @@ def inventory_tech_stack(
         manifests = client.list_dependency_manifests(tree)
         ref_name = ref or meta.get("default_branch")
 
-        # Read dependency manifests (skip prose/legal files) + sample sources for imports.
+        # Read dependency manifests, infra evidence, and sample sources for imports.
         texts: dict[str, str] = {}
         dep_paths = [p for p in manifests if _is_dep_manifest_path(p)][:25]
-        for path in dep_paths:
+        infra_paths = [
+            p for p in manifests if _is_infra_evidence_path(p) and p not in dep_paths
+        ][:20]
+        # Also pick infra paths from the full tree (suffixes / Dockerfiles) if not listed.
+        for path in paths:
+            if _is_infra_evidence_path(path) and path not in infra_paths and path not in dep_paths:
+                infra_paths.append(path)
+            if len(infra_paths) >= 20:
+                break
+        for path in dep_paths + infra_paths:
             try:
                 texts[path] = client.get_file_content(owner, repo, path, ref=ref_name)
             except Exception:

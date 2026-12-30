@@ -138,3 +138,131 @@ def test_django_from_import_still_detected() -> None:
         },
     )
     assert "django" in result["frameworks"]
+
+
+def test_gemfile_rails_case_sensitive_basename() -> None:
+    """Gemfile must match even though basenames are lowercased for comparison."""
+    result = _detect_from_paths_and_text(
+        ["Gemfile", "LICENSE"],
+        {
+            "Gemfile": "source 'https://rubygems.org'\ngem 'rails', '~> 7.1'\n",
+            "LICENSE": MIT_LICENSE,
+        },
+    )
+    assert "rails" in result["frameworks"]
+
+
+def test_pipfile_fastapi_case_sensitive_basename() -> None:
+    """Pipfile (mixed-case path) must be read as a dependency manifest."""
+    pipfile = """\
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+fastapi = ">=1.0"
+uvicorn = "*"
+
+[dev-packages]
+pytest = "*"
+"""
+    result = _detect_from_paths_and_text(
+        ["Pipfile"],
+        {"Pipfile": pipfile},
+    )
+    assert "fastapi" in result["frameworks"]
+
+
+def test_pyproject_project_dependencies_one_line() -> None:
+    toml = '[project]\nname = "svc"\ndependencies = ["fastapi>=1.0", "uvicorn"]\n'
+    result = _detect_from_paths_and_text(
+        ["pyproject.toml"],
+        {"pyproject.toml": toml},
+    )
+    assert "fastapi" in result["frameworks"]
+
+
+def test_pyproject_project_dependencies_multiline_optional_and_groups() -> None:
+    toml = """\
+[project]
+name = "svc"
+dependencies = [
+  "httpx>=0.27",
+]
+[project.optional-dependencies]
+web = ["fastapi>=1.0"]
+[dependency-groups]
+dev = ["pytest>=8"]
+"""
+    result = _detect_from_paths_and_text(
+        ["pyproject.toml"],
+        {"pyproject.toml": toml},
+    )
+    assert "fastapi" in result["frameworks"]
+
+
+def test_pyproject_broken_toml_does_not_raise() -> None:
+    result = _detect_from_paths_and_text(
+        ["pyproject.toml"],
+        {"pyproject.toml": "[project\ndependencies = ["},
+    )
+    assert result["frameworks"] == []
+
+
+def test_aws_from_terraform_not_comment() -> None:
+    result = _detect_from_paths_and_text(
+        ["infra/main.tf"],
+        {
+            "infra/main.tf": 'provider "aws" {\n  region = "us-east-1"\n}\n# azure leftover comment\n',
+        },
+    )
+    assert "aws" in result["cloud_infra"]
+    assert "terraform" in result["cloud_infra"]
+
+
+def test_postgres_from_docker_compose_image() -> None:
+    compose = """\
+services:
+  db:
+    image: postgres:15
+    # mysql:8 would be a comment only
+"""
+    result = _detect_from_paths_and_text(
+        ["docker-compose.yml"],
+        {"docker-compose.yml": compose},
+    )
+    assert "postgres" in result["databases"]
+    assert "mysql" not in result["databases"]
+    assert "docker" in result["cloud_infra"]
+
+
+def test_fastapi_from_dockerfile_pip_install() -> None:
+    docker = """\
+FROM python:3.12-slim
+# pip install express  — comment must not count
+RUN pip install fastapi==0.110.0 uvicorn
+"""
+    result = _detect_from_paths_and_text(
+        ["Dockerfile"],
+        {"Dockerfile": docker},
+    )
+    assert "fastapi" in result["frameworks"]
+    assert "express" not in result["frameworks"]
+    assert "docker" in result["cloud_infra"]
+
+
+def test_next_config_alone_detects_nextjs() -> None:
+    result = _detect_from_paths_and_text(
+        ["next.config.mjs"],
+        {},
+    )
+    assert "nextjs" in result["frameworks"]
+
+
+def test_vue_config_alone_detects_vue() -> None:
+    result = _detect_from_paths_and_text(
+        ["vue.config.ts"],
+        {},
+    )
+    assert "vue" in result["frameworks"]

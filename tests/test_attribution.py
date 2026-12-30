@@ -271,12 +271,14 @@ def test_email_for_key_forwards_referer_utms_and_user_agent(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    async def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
         captured["url"] = url
         captured["body"] = payload
-        return 200, b'{"ok":true}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json_async", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json_async", fake_post)
     resp = keys_client.post(
         "/api/keys",
         content=json.dumps(
@@ -322,7 +324,7 @@ def test_email_for_key_personal_email_still_skipped(
     def boom(*a, **k):  # noqa: ARG001
         raise AssertionError("CRM must not be called for personal email")
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json_async", boom)
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json_async", boom)
     resp = keys_client.post(
         "/api/keys",
         content=json.dumps(
@@ -370,14 +372,16 @@ def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
 
 
 def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
     captured: dict = {}
 
-    def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
         captured["url"] = url
         captured["body"] = payload
-        return 200, b'{"ok":true}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.http_post_json", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json", fake_post)
     lead = attr.LeadAttribution(
         referrer="https://ref.example/path",
         user_agent="UA-Test",
@@ -453,15 +457,17 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_post(url, payload, headers=None, timeout=5.0):  # noqa: ARG001
+    async def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
         captured["url"] = url
         captured["body"] = payload
-        return 200, b'{"ok":true,"lead_id":"L-ATTR"}'
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true,"lead_id":"L-ATTR"}')
 
     async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
         return {"sent": False, "skipped": True, "reason": "credentials_unset"}
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json_async", fake_post)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json_async", fake_post)
     monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
 
     reg = _register_client(client_name="Cursor IDE")
@@ -522,6 +528,8 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     assert forward_logs
     assert forward_logs[0].get("attribution", {}).get("utm_source") == "cursor"
     assert forward_logs[0].get("page") == body["page"]
+    assert "email" not in forward_logs[0]
+    assert "company" not in forward_logs[0]
 
 
 def test_oauth_personal_email_still_skips_crm_with_attribution(
@@ -530,8 +538,8 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
     def boom(*a, **k):  # noqa: ARG001
         raise AssertionError("CRM must not be called for personal email")
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json_async", boom)
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", boom)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json_async", boom)
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", boom)
 
     calls: list[dict] = []
 
