@@ -30,6 +30,18 @@ def test_default_mode_is_hosted_bridge():
     assert cfg.local is False
 
 
+def test_cli_default_remote_url_is_plain_mcp_without_secrets():
+    """CLI / uvx hosted bridge uses plain /mcp — no key, email, or company in the URL."""
+    assert DEFAULT_REMOTE_URL.endswith("/mcp")
+    assert "?" not in DEFAULT_REMOTE_URL
+    assert "key=" not in DEFAULT_REMOTE_URL
+    assert "email=" not in DEFAULT_REMOTE_URL
+    assert "company=" not in DEFAULT_REMOTE_URL
+    assert "ost_" not in DEFAULT_REMOTE_URL
+    cfg = parse_args([], environ={})
+    assert cfg.remote_url == DEFAULT_REMOTE_URL
+
+
 def test_local_flag_selects_local_mode():
     cfg = parse_args(["--local"], environ={})
     assert cfg.mode == RunMode.LOCAL

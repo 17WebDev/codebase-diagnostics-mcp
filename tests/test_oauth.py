@@ -166,6 +166,31 @@ def test_authorize_get_renders_branded_form() -> None:
     assert challenge in html
 
 
+def test_authorize_get_ignores_email_and_company_query() -> None:
+    """GET must not prefill email/company from the query string (PII out of URLs)."""
+    reg = _register_client()
+    _, challenge = _pkce_pair()
+    email = "prefill@acme.io"
+    company = "Prefill Corp"
+    query = (
+        f"client_id={reg['client_id']}"
+        f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback"
+        f"&response_type=code&code_challenge={challenge}"
+        f"&code_challenge_method=S256&state=xyz"
+        f"&email={quote_plus(email)}&company={quote_plus(company)}"
+    )
+    resp = asyncio.run(oauth_authorize(_request("/oauth/authorize", query=query)))
+    assert resp.status_code == 200
+    html = resp.body.decode()
+    assert f'value="{email}"' not in html
+    assert f"value=\"{company}\"" not in html
+    assert email not in html
+    assert company not in html
+    # Empty inputs still present for the user to fill.
+    assert 'id="email"' in html and 'name="email"' in html
+    assert 'id="company"' in html and 'name="company"' in html
+
+
 def test_authorize_page_has_no_free_copy() -> None:
     html = oauth.render_authorize_page(
         client_id="cid",

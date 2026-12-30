@@ -639,8 +639,14 @@ async def _oauth_authorize_impl(request: Request) -> Response:
     state = params.get("state")
     scope = params.get("scope")
     resource = params.get("resource")
-    email = params.get("email") or ""
-    company = params.get("company") or ""
+    # Do not prefill email/company from the GET query string (avoids putting PII
+    # in shared authorize URLs / host request logs). Form POST still collects them.
+    if request.method == "GET":
+        email = ""
+        company = ""
+    else:
+        email = params.get("email") or ""
+        company = params.get("company") or ""
 
     csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
     csrf_token = csrf_cookie if csrf_cookie else issue_csrf_token()

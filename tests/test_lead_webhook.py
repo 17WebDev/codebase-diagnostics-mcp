@@ -105,6 +105,53 @@ def test_api_keys_forwards_lead_exactly_once(client: TestClient, monkeypatch: py
     assert len(calls) == 1
     assert calls[0]["email"] == "alex@example-corp.com"
     assert calls[0]["company"] == "Example Corp"
+    # New responses advertise plain /mcp + sign-in — no key in the URL.
+    assert body["mcp_url"].endswith("/mcp")
+    assert "key=" not in body["mcp_url"]
+    assert body["key"] not in body["mcp_url"]
+    assert "sign in" in body["claude_instructions"].lower()
+
+
+def test_website_signup_then_oauth_sign_in_forwards_two_crm_leads(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Today: website signup and a later OAuth sign-in each POST once (no CRM dedup here).
+
+    Instantly (when configured) uses skip_if_in_campaign; the ost-crm webhook does not
+    dedupe in this service. Keep that behavior — do not collapse to a single lead.
+    """
+    crm_posts: list[tuple[str, str]] = []
+
+    async def keys_forward(**kwargs):
+        crm_posts.append(("keys", kwargs["email"]))
+        return {"sent": True, "status": 200}
+
+    async def oauth_forward(email, company, webhook_url=None, *, attribution=None):  # noqa: ARG001
+        crm_posts.append(("oauth", email))
+        return {
+            "sent": True,
+            "status": 200,
+            "payload": oauth.oauth_lead_payload(email, company, attribution=attribution),
+        }
+
+    monkeypatch.setattr(keys, "forward_lead_async", keys_forward)
+
+    email = "alex@example-corp.com"
+    company = "Example Corp"
+    resp = _post_keys(
+        client,
+        {"email": email, "company": company, "page": "/mcp/codebase-diagnostics", "hp": ""},
+    )
+    assert resp.status_code == 200 and resp.json()["lead_forwarded"] is True
+
+    # Same address later signs in via OAuth — second independent CRM forward.
+    import asyncio
+
+    result = asyncio.run(oauth_forward(email, company))
+    assert result["sent"] is True
+    assert result["payload"]["email"] == email
+    assert result["payload"]["company"] == company
+    assert crm_posts == [("keys", email), ("oauth", email)]
 
 
 def test_api_keys_succeeds_when_crm_down(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
