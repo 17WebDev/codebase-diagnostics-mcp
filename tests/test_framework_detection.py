@@ -435,6 +435,82 @@ def test_dockerfile_avoids_echo_and_prefix_false_detections() -> None:
     assert "express" not in names
 
 
+def test_dockerfile_pip_user_flag_and_env_yarn_global() -> None:
+    """pip --user is boolean; env prefix and yarn global add must still detect."""
+    cases: list[tuple[str, str]] = [
+        ("FROM python:3.12\nRUN pip install --user django\n", "django"),
+        (
+            'FROM python:3.12\nRUN ["pip", "install", "--user", "django"]\n',
+            "django",
+        ),
+        ("FROM python:3.12\nRUN pip install django --user\n", "django"),
+        (
+            "FROM python:3.12\nRUN pip install --user django flask fastapi\n",
+            "django",
+        ),
+        (
+            "FROM node:20\nRUN env NODE_ENV=production npm install express\n",
+            "express",
+        ),
+        ("FROM node:20\nRUN yarn global add express\n", "express"),
+    ]
+    for docker, framework in cases:
+        result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+        assert framework in result["frameworks"], docker
+    multi = extract_dependency_names(
+        "Dockerfile",
+        "FROM python:3.12\nRUN pip install --user django flask fastapi\n",
+    )
+    assert {"django", "flask", "fastapi"} <= multi
+
+
+def test_dockerfile_value_flags_not_detected_as_packages() -> None:
+    """Real value-taking flags must not contribute their values as package names."""
+    cases: list[tuple[str, set[str], set[str]]] = [
+        (
+            "FROM node:20\nRUN npm install --prefix express --registry https://registry.npmjs.org/ lodash\n",
+            {"lodash"},
+            {"express"},
+        ),
+        (
+            "FROM python:3.12\nRUN pip install --index-url https://pypi.org/simple --target django flask\n",
+            {"flask"},
+            {"django"},
+        ),
+        (
+            "FROM node:20\nRUN yarn add --cwd express lodash\n",
+            {"lodash"},
+            {"express"},
+        ),
+        (
+            "FROM node:20\nRUN pnpm add --dir express lodash\n",
+            {"lodash"},
+            {"express"},
+        ),
+        (
+            "FROM oven/bun\nRUN bun add --cwd express lodash\n",
+            {"lodash"},
+            {"express"},
+        ),
+        (
+            "FROM python:3.12\nRUN uv pip install --index-url https://example.com/simple --target django flask\n",
+            {"flask"},
+            {"django"},
+        ),
+        (
+            "FROM python:3.12\nRUN poetry add --directory express fastapi\n",
+            {"fastapi"},
+            {"express"},
+        ),
+    ]
+    for docker, must_have, must_not in cases:
+        names = extract_dependency_names("Dockerfile", docker)
+        for pkg in must_have:
+            assert pkg in names, (docker, pkg, names)
+        for pkg in must_not:
+            assert pkg not in names, (docker, pkg, names)
+
+
 def test_dockerfile_parser_linear_time_on_long_whitespace() -> None:
     import time
 

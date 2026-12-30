@@ -642,29 +642,241 @@ def _npm_package_token_name(token: str) -> str | None:
 _DOCKER_NPM_EXES = frozenset({"npm", "yarn", "pnpm", "bun"})
 _DOCKER_PIP_EXES = frozenset({"pip", "pip3", "poetry", "uv"})
 _DOCKER_SHELL_EXES = frozenset({"sh", "bash", "dash", "zsh", "ash"})
-# Flags whose next argv token is a value, not a package name.
-_DOCKER_VALUE_FLAGS = frozenset(
-    {
-        "--prefix",
-        "--userconfig",
-        "--globalconfig",
-        "--cache",
-        "--tmp",
-        "--user",
-        "--target",
-        "--root",
-        "--src",
-        "--requirement",
-        "--constraint",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
-        "-r",
-        "-c",
-        "-t",
-        "-e",  # pip editable path/url — treat next as non-framework token
-    }
-)
+# Per package-manager: flags whose next argv token is a value (not a package).
+# Checked against each tool's docs. Unknown flags take no value.
+# Notably pip ``--user`` is boolean (install to user site) — not listed here.
+_DOCKER_VALUE_FLAGS_BY_TOOL: dict[str, frozenset[str]] = {
+    "npm": frozenset(
+        {
+            "--prefix",
+            "--userconfig",
+            "--globalconfig",
+            "--cache",
+            "--tmp",
+            "--tmpdir",
+            "--registry",
+            "--tag",
+            "--workspace",
+            "-w",
+            "--omit",
+            "--include",
+            "--install-strategy",
+            "--before",
+            "--loglevel",
+            "--logs-dir",
+            "--logs-max",
+            "--fetch-retries",
+            "--fetch-retry-mintimeout",
+            "--fetch-retry-maxtimeout",
+            "--fetch-retry-factor",
+            "--fetch-timeout",
+            "--otp",
+            "--access",
+            "--script-shell",
+            "--shell",
+            "--node-options",
+        }
+    ),
+    "yarn": frozenset(
+        {
+            "--cwd",
+            "--registry",
+            "--network-timeout",
+            "--network-concurrency",
+            "--mutex",
+            "--preferred-cache-folder",
+            "--cache-folder",
+            "--modules-folder",
+            "--global-folder",
+            "--prefix",
+            "--mode",  # Yarn Berry
+        }
+    ),
+    "pnpm": frozenset(
+        {
+            "--dir",
+            "-C",
+            "--prefix",
+            "--store-dir",
+            "--global-dir",
+            "--cache-dir",
+            "--state-dir",
+            "--virtual-store-dir",
+            "--lockfile-dir",
+            "--modules-dir",
+            "--registry",
+            "--filter",
+            "-F",
+            "--test-pattern",
+            "--changed-files-ignore-pattern",
+            "--hoist-pattern",
+            "--public-hoist-pattern",
+            "--npm-path",
+            "--loglevel",
+            "--reporter",
+            "--network-concurrency",
+            "--child-concurrency",
+            "--fetch-retries",
+            "--fetch-retry-factor",
+            "--fetch-retry-mintimeout",
+            "--fetch-retry-maxtimeout",
+            "--fetch-timeout",
+        }
+    ),
+    "bun": frozenset(
+        {
+            "--cwd",
+            "--config",
+            "-c",
+            "--backend",
+            "--linker",
+            "--registry",
+            "--cache-dir",
+        }
+    ),
+    "pip": frozenset(
+        {
+            "-r",
+            "--requirement",
+            "-c",
+            "--constraint",
+            "-e",
+            "--editable",
+            "-t",
+            "--target",
+            "--platform",
+            "--python-version",
+            "--implementation",
+            "--abi",
+            "--root",
+            "--prefix",
+            "--src",
+            "-b",
+            "--build",
+            "--upgrade-strategy",
+            "-i",
+            "--index-url",
+            "--pypi-url",
+            "--extra-index-url",
+            "-f",
+            "--find-links",
+            "--no-binary",
+            "--only-binary",
+            "--progress-bar",
+            "--root-user-action",
+            "--report",
+            "--group",
+            "--python",
+            "--config-settings",
+            "-C",
+            "--global-option",
+            "--hash",
+            "--use-feature",
+            "--use-deprecated",
+            "--client-cert",
+            "--cert",
+            "--proxy",
+            "--retries",
+            "--timeout",
+            "--exists-action",
+            "--trusted-host",
+            "--key",
+            "--log",
+            "--refresh-package",
+            "--uploaded-prior-to",
+            "--all-releases",
+            "--only-final",
+        }
+    ),
+    "uv": frozenset(
+        {
+            # ``uv pip install`` mirrors pip value flags; ``uv add`` extras included.
+            "-r",
+            "--requirement",
+            "--requirements",
+            "-c",
+            "--constraint",
+            "-e",
+            "--editable",
+            "-t",
+            "--target",
+            "--python",
+            "--python-version",
+            "--platform",
+            "--implementation",
+            "--abi",
+            "--root",
+            "--prefix",
+            "--src",
+            "--upgrade-strategy",
+            "-i",
+            "--index-url",
+            "--index",
+            "--default-index",
+            "--extra-index-url",
+            "-f",
+            "--find-links",
+            "--find-link",
+            "--no-binary",
+            "--only-binary",
+            "--config-settings",
+            "--config-file",
+            "--cache-dir",
+            "--directory",
+            "--project",
+            "--package",
+            "--group",
+            "--optional",
+            "--python-preference",
+            "--link-mode",
+            "--index-strategy",
+            "--keyring-provider",
+            "--resolver",
+            "--reinstall-package",
+            "--upgrade-package",
+            "-P",
+            "--with",
+            "--exclude-newer",
+        }
+    ),
+    "poetry": frozenset(
+        {
+            "--directory",
+            "-C",
+            "--project",
+            "--group",
+            "-G",
+            "--extras",
+            "-E",
+            "--python",
+            "--source",
+            "-e",
+            "--editable",
+            "--platform",
+            "--marker",
+            "--config-settings",
+        }
+    ),
+}
+
+
+def _dockerfile_value_flags(tool: str) -> frozenset[str]:
+    return _DOCKER_VALUE_FLAGS_BY_TOOL.get(tool, frozenset())
+
+
+def _dockerfile_advance_past_flag(
+    tokens: list[str], index: int, value_flags: frozenset[str]
+) -> int:
+    """Advance past a flag token; unknown flags take no value."""
+    if index >= len(tokens):
+        return index
+    t = tokens[index]
+    if "=" in t:
+        return index + 1
+    flag = t.split("=", 1)[0]
+    if flag in value_flags:
+        return index + 2
+    return index + 1
 
 
 def _dockerfile_escape_char(text: str) -> str:
@@ -927,21 +1139,17 @@ def _dockerfile_exe_basename(token: str) -> str:
     return t.lower()
 
 
-def _dockerfile_collect_pkg_args(tokens: list[str], *, kind: str) -> set[str]:
+def _dockerfile_collect_pkg_args(
+    tokens: list[str], *, kind: str, tool: str
+) -> set[str]:
     """Collect exact package names after an install verb; skip flags/values."""
     names: set[str] = set()
+    value_flags = _dockerfile_value_flags(tool)
     i = 0
     while i < len(tokens):
         t = tokens[i]
         if t.startswith("-"):
-            flag = t.split("=", 1)[0]
-            if "=" in t:
-                i += 1
-                continue
-            if flag in _DOCKER_VALUE_FLAGS:
-                i += 2
-                continue
-            i += 1
+            i = _dockerfile_advance_past_flag(tokens, i, value_flags)
             continue
         if kind == "npm":
             name = _npm_package_token_name(t)
@@ -969,6 +1177,26 @@ def _dockerfile_names_from_argv(argv: list[str]) -> set[str]:
         # Skip sudo / env assignments / bare flags at this position.
         if exe == "sudo":
             i += 1
+            continue
+        # ``env [NAME=VALUE]... command`` — peel and keep scanning for the real cmd.
+        if exe == "env":
+            i += 1
+            while i < n:
+                tok = tokens[i]
+                if tok.startswith("-"):
+                    # ``env -u NAME`` / ``env --unset NAME`` take a value.
+                    flag = tok.split("=", 1)[0]
+                    if flag in {"-u", "--unset"}:
+                        i = _dockerfile_advance_past_flag(
+                            tokens, i, frozenset({"-u", "--unset"})
+                        )
+                    else:
+                        i += 1
+                    continue
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                    i += 1
+                    continue
+                break
             continue
         if "=" in raw and not raw.startswith("-") and exe not in (
             _DOCKER_NPM_EXES | _DOCKER_PIP_EXES | {"python", "python3", "pip", "pip3"}
@@ -1010,35 +1238,36 @@ def _dockerfile_names_from_argv(argv: list[str]) -> set[str]:
                 "pip3",
             }:
                 rest = tokens[i + 3 :]
-                # flags then install
+                pip_flags = _dockerfile_value_flags("pip")
                 k = 0
                 while k < len(rest) and rest[k].startswith("-"):
-                    flag = rest[k].split("=", 1)[0]
-                    if "=" in rest[k]:
-                        k += 1
-                    elif flag in _DOCKER_VALUE_FLAGS:
-                        k += 2
-                    else:
-                        k += 1
+                    k = _dockerfile_advance_past_flag(rest, k, pip_flags)
                 if k < len(rest) and rest[k].lower() == "install":
-                    names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="pep508")
+                    names |= _dockerfile_collect_pkg_args(
+                        rest[k + 1 :], kind="pep508", tool="pip"
+                    )
             return names
 
         # npm / yarn / pnpm / bun
         if exe in _DOCKER_NPM_EXES:
             rest = tokens[i + 1 :]
+            tool_flags = _dockerfile_value_flags(exe)
             k = 0
             while k < len(rest) and rest[k].startswith("-"):
-                flag = rest[k].split("=", 1)[0]
-                if "=" in rest[k]:
-                    k += 1
-                elif flag in _DOCKER_VALUE_FLAGS:
-                    k += 2
-                else:
-                    k += 1
+                k = _dockerfile_advance_past_flag(rest, k, tool_flags)
             if k >= len(rest):
                 return names
             verb = rest[k].lower()
+            # yarn global add <pkgs>
+            if exe == "yarn" and verb == "global":
+                g = k + 1
+                while g < len(rest) and rest[g].startswith("-"):
+                    g = _dockerfile_advance_past_flag(rest, g, tool_flags)
+                if g < len(rest) and rest[g].lower() == "add":
+                    names |= _dockerfile_collect_pkg_args(
+                        rest[g + 1 :], kind="npm", tool="yarn"
+                    )
+                return names
             ok = False
             if exe == "npm" and verb in {"install", "i", "ci", "add"}:
                 # npm ci has no packages — only count when install/add/i with args
@@ -1048,28 +1277,29 @@ def _dockerfile_names_from_argv(argv: list[str]) -> set[str]:
             elif exe == "bun" and verb in {"add", "install"}:
                 ok = True
             if ok:
-                names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="npm")
+                names |= _dockerfile_collect_pkg_args(
+                    rest[k + 1 :], kind="npm", tool=exe
+                )
             return names
 
         # pip / pip3 / poetry / uv
         if exe in _DOCKER_PIP_EXES:
             rest = tokens[i + 1 :]
+            tool = "pip" if exe in {"pip", "pip3"} else exe
             if exe == "uv" and rest and rest[0].lower() == "pip":
                 rest = rest[1:]
+                tool = "uv"
+            tool_flags = _dockerfile_value_flags(tool)
             k = 0
             while k < len(rest) and rest[k].startswith("-"):
-                flag = rest[k].split("=", 1)[0]
-                if "=" in rest[k]:
-                    k += 1
-                elif flag in _DOCKER_VALUE_FLAGS:
-                    k += 2
-                else:
-                    k += 1
+                k = _dockerfile_advance_past_flag(rest, k, tool_flags)
             if k >= len(rest):
                 return names
             verb = rest[k].lower()
             if verb in {"install", "add"}:
-                names |= _dockerfile_collect_pkg_args(rest[k + 1 :], kind="pep508")
+                names |= _dockerfile_collect_pkg_args(
+                    rest[k + 1 :], kind="pep508", tool=tool
+                )
             return names
 
         # Unrecognized leading token — advance past env/flags/cd and keep scanning.
@@ -1081,16 +1311,11 @@ def _dockerfile_names_from_argv(argv: list[str]) -> set[str]:
                 i += 1
             continue
         if raw.startswith("-"):
-            flag = raw.split("=", 1)[0]
-            if "=" in raw:
-                i += 1
-            elif flag in _DOCKER_VALUE_FLAGS:
-                i += 2
-            else:
-                i += 1
+            # Tool unknown yet — unknown flags take no value.
+            i = _dockerfile_advance_past_flag(tokens, i, frozenset())
             continue
         # Unknown command (echo/printf/uninstall/…) — stop this argv walk.
-        if exe in {"echo", "printf", "label", "env", "uninstall", "remove", "rm"}:
+        if exe in {"echo", "printf", "label", "uninstall", "remove", "rm"}:
             return names
         # Fall through: try next token (e.g. after a lone assignment already handled).
         i += 1
