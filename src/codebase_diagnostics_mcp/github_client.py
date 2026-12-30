@@ -85,12 +85,13 @@ OWNER_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 # Repo names: letters, digits, '.', '-', '_' — leading '.' and trailing '-' / '.' / '_' OK.
 # Still reject standalone '.' / '..' in is_valid_repo_name.
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-# Owners follow GitHub user/org rules: alnum + single hyphens; no leading/trailing hyphen.
-OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+# Owners: ASCII letters, digits, hyphens, underscores only (EMU / legacy accounts).
+# Dots, slashes, percent, whitespace, and non-ASCII stay refused via full-string match.
+OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 # Back-compat alias used by older call sites / tests.
 OWNER_REPO_NAME_RE = REPO_NAME_RE
 REPO_NAME_MAX_LEN = 100
-OWNER_NAME_MAX_LEN = 39
+OWNER_NAME_MAX_LEN = 100
 # Git refs: branch / tag / sha — no control chars or path traversal segments.
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
 
@@ -157,17 +158,25 @@ def is_valid_repo_name(name: str) -> bool:
 
 
 def is_valid_owner_name(name: str) -> bool:
-    """True for a GitHub user/org login (stricter than repo names)."""
+    """True for a GitHub owner login (letters, digits, ``_``, ``-``; 1–100 chars).
+
+    Underscores (enterprise-managed users) and trailing/doubled hyphens are
+    allowed; GitHub returns not-found for names that do not exist. Dots stay
+    refused. Full-string match so a trailing newline cannot slip through.
+    """
     text = "" if name is None else str(name)
     if not text or len(text) > OWNER_NAME_MAX_LEN:
         return False
+    # Do not strip-to-fix: trailing/leading whitespace (incl. newlines) must refuse.
     if text != text.strip():
         return False
     if text in {".", ".."}:
         return False
     if _name_has_forbidden_chars(text):
         return False
-    return bool(OWNER_NAME_RE.match(text))
+    if "%" in text:
+        return False
+    return bool(OWNER_NAME_RE.fullmatch(text))
 
 
 def is_valid_owner_or_repo_name(name: str) -> bool:

@@ -57,14 +57,52 @@ def test_repo_names_accept_leading_dot_and_trailing_hyphen_or_dot():
     for bad in (".", "..", "", "has/slash", "has\\slash", "has space", "has\nnewline", "x" * 101, "\u200bhidden"):
         assert not is_valid_repo_name(bad), bad
 
-    # Owners stay on GitHub login rules (no leading dot / trailing hyphen).
+    # Owners allow underscores / trailing hyphens; dots stay refused.
     assert is_valid_owner_name("acme")
     assert is_valid_owner_name("17WebDev")
     assert not is_valid_owner_name(".github")
-    assert not is_valid_owner_name("acme-")
-    assert not is_valid_owner_name("-acme")
     with pytest.raises(GitHubError):
         validate_owner_repo(".github", "widgets")
+
+
+def test_owner_names_accept_underscore_and_hyphen_variants():
+    """Regression: owners main accepts (EMU underscores, trailing/doubled hyphens)."""
+    forty = "a" * 40
+    accepted = ("octo_acme", "Octo_Acme", "octo-", "octo--acme", forty)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"full_name": request.url.path.removeprefix("/repos/"), "default_branch": "main"},
+        )
+
+    client = GitHubClient(token="t", transport=httpx.MockTransport(handler))
+    for owner in accepted:
+        assert is_valid_owner_name(owner), owner
+        assert validate_owner_repo(owner, "widgets") == (owner, "widgets")
+        client.get_repo(owner, "widgets")
+        assert seen[-1] == f"/repos/{owner}/widgets"
+
+    refused = (
+        ".",
+        "..",
+        "octo.acme",
+        "octo_acme\n",
+        "octo/acme",
+        "octo%2facme",
+        "",
+        "x" * 101,
+    )
+    for owner in refused:
+        before = len(seen)
+        assert not is_valid_owner_name(owner), owner
+        with pytest.raises(GitHubError):
+            validate_owner_repo(owner, "widgets")
+        with pytest.raises(GitHubError):
+            client.get_repo(owner, "widgets")
+        assert len(seen) == before  # 0 GitHub requests for refused names
 
 
 def test_github_url_path_traversal_impossible():
