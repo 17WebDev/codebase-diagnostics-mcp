@@ -15,10 +15,13 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from codebase_diagnostics_mcp import github_oauth, keys, oauth
-from codebase_diagnostics_mcp.lead_delivery import (
+from codebase_diagnostics_mcp.privacy_log import (
+    AccessLogPrivacyFilter,
+    REDACTED_PATH,
     RedactSensitiveLogFilter,
     install_privacy_log_filters,
     redact_sensitive_text,
+    route_template_for_path,
 )
 from codebase_diagnostics_mcp.security import (
     CSRF_COOKIE_NAME,
@@ -411,17 +414,29 @@ def test_redact_sensitive_text_strips_key_query_and_email() -> None:
     assert "[redacted-email]" in cleaned
 
 
-def test_access_log_filter_redacts_key_in_record() -> None:
+def test_redaction_never_raises_on_malformed_url() -> None:
+    weird = "http://[bad/path?key=ost_secret&email=" + EMAIL
+    assert route_template_for_path(weird) == REDACTED_PATH
+    assert redact_sensitive_text(weird)  # must not raise
+    # Percent-encoded and double-encoded key in path → unknown → template placeholder.
+    enc = "/mcp/" + quote_plus(quote_plus("ost_deadbeefcafe"))
+    assert route_template_for_path(enc) in {REDACTED_PATH, "/mcp"}
+    assert route_template_for_path("/api/keys") == "/api/keys"
+    assert route_template_for_path("/mcp?key=ost_deadbeefcafe") == "/mcp"
+
+
+def test_access_log_filter_uses_route_template() -> None:
     install_privacy_log_filters()
     record = logging.LogRecord(
         name="uvicorn.access",
         level=logging.INFO,
         pathname=__file__,
         lineno=1,
-        msg='127.0.0.1 - "GET /mcp?key=ost_deadbeefcafe HTTP/1.1" 200',
-        args=(),
+        msg='%s - "%s %s HTTP/1.1" %s',
+        args=("127.0.0.1", "GET", f"/mcp?key=ost_deadbeefcafe", 200),
         exc_info=None,
     )
-    assert RedactSensitiveLogFilter().filter(record) is True
+    assert AccessLogPrivacyFilter().filter(record) is True
+    assert record.args[2] == "/mcp"
     assert "ost_deadbeefcafe" not in record.getMessage()
-    assert "[redacted]" in record.getMessage()
+    assert RedactSensitiveLogFilter().filter(record) is True

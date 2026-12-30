@@ -1204,7 +1204,9 @@ class McpOAuthGate:
 
 def streamable_http_app():
     """Starlette app for Streamable HTTP, with optional OAuth gate on ``/mcp``."""
-    return McpOAuthGate(mcp.streamable_http_app())
+    from .privacy_log import PrivacyExceptionMiddleware
+
+    return PrivacyExceptionMiddleware(McpOAuthGate(mcp.streamable_http_app()))
 
 
 def _run_http_server(*, host: str, port: int) -> None:
@@ -1220,7 +1222,7 @@ def _run_http_server(*, host: str, port: int) -> None:
     # (FastMCP's built-in auth always requires tokens; we keep the gate optional).
     import uvicorn
 
-    from .lead_delivery import install_privacy_log_filters
+    from .privacy_log import install_privacy_log_filters
 
     install_privacy_log_filters()
 

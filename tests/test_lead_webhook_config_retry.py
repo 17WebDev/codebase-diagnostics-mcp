@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 
+import httpx
 import pytest
 
 from codebase_diagnostics_mcp import keys, oauth
 from codebase_diagnostics_mcp.lead_delivery import (
+    BASE_RETRY_BACKOFF_SECONDS,
     INTENDED_LEAD_WEBHOOK_URL,
     MAX_LEAD_RETRY_ATTEMPTS,
+    MAX_LEAD_RETRY_QUEUE,
     LeadPostResult,
+    _parse_retry_after,
     _retry_queue,
     enqueue_lead_retry,
     maybe_enqueue_from_result,
@@ -159,3 +164,75 @@ def test_forward_lead_schedules_retry_without_raising(monkeypatch: pytest.Monkey
     result = keys.forward_lead(email="alex@example-corp.com", company="Example Corp")
     assert result["sent"] is False
     assert any(j.event_id == result.get("event_id") for j in _retry_queue)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["NaN", "nan", "Infinity", "-Infinity", "-1", "abc", ""],
+)
+def test_retry_after_invalid_uses_normal_backoff(raw: str) -> None:
+    headers = httpx.Headers({"Retry-After": raw} if raw else {})
+    assert _parse_retry_after(headers) is None
+
+    reset_lead_delivery_for_tests()
+    payload = {"email": "a@b.co", "company": "C", "source": "Codebase Diagnostics MCP"}
+    before = time.time()
+    maybe_enqueue_from_result(
+        "https://127.0.0.1:9/test-leads",
+        payload,
+        LeadPostResult(
+            sent=False,
+            status=503,
+            reason="Webhook HTTP 503",
+            retryable=True,
+            retry_after=_parse_retry_after(httpx.Headers({"Retry-After": raw})) if raw else float("nan"),
+        ),
+        event_id="evt-nan",
+    )
+    assert len(_retry_queue) == 1
+    job = _retry_queue[0]
+    assert math.isfinite(job.next_at)
+    # Normal attempt-0 backoff is BASE_RETRY_BACKOFF_SECONDS (not ~0 / NaN).
+    assert job.next_at >= before + BASE_RETRY_BACKOFF_SECONDS - 0.05
+
+
+def test_queue_full_logs_each_drop_at_error(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reset_lead_delivery_for_tests()
+    payload = {"email": "drop.me@example-corp.test", "company": "DropCo", "source": "Codebase Diagnostics MCP"}
+    for i in range(MAX_LEAD_RETRY_QUEUE):
+        enqueue_lead_retry(
+            "https://127.0.0.1:9/test-leads",
+            payload,
+            attempt=0,
+            delay=60.0,
+            event_id=f"evt-keep-{i}",
+        )
+    assert len(_retry_queue) == MAX_LEAD_RETRY_QUEUE
+
+    with caplog.at_level(logging.ERROR, logger="codebase_diagnostics_mcp.lead_delivery"):
+        enqueue_lead_retry(
+            "https://127.0.0.1:9/test-leads",
+            payload,
+            attempt=0,
+            delay=60.0,
+            event_id="evt-dropped-1",
+        )
+        enqueue_lead_retry(
+            "https://127.0.0.1:9/test-leads",
+            {"email": "other@example-corp.test", "company": "OtherCo", "source": "x"},
+            attempt=0,
+            delay=60.0,
+            event_id="evt-dropped-2",
+        )
+    assert len(_retry_queue) == MAX_LEAD_RETRY_QUEUE
+    drops = [r for r in caplog.records if "lead_webhook_retry_dropped" in r.getMessage()]
+    assert len(drops) == 2
+    assert all(r.levelno >= logging.ERROR for r in drops)
+    blob = "\n".join(r.getMessage() for r in drops) + "\n" + capsys.readouterr().out
+    assert "evt-dropped-1" in blob
+    assert "evt-dropped-2" in blob
+    assert "drop.me@example-corp.test" not in blob
+    assert "DropCo" not in blob
+    assert "OtherCo" not in blob

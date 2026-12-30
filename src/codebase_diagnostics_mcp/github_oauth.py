@@ -524,7 +524,7 @@ async def complete_github_callback(
                 "route": "/oauth/github/callback",
                 "outcome": "attempt",
                 "email_domain_type": email_domain_type(email),
-                "attribution": attribution_notes_log(pending.attribution),
+                "attribution_present": attribution_notes_log(pending.attribution),
             }
         )
         result_post = await post_lead_json_async(

@@ -526,10 +526,60 @@ def test_oauth_post_preserves_attribution_in_crm_payload(
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     forward_logs = [row for row in logged if row.get("event") == "oauth_lead_forward"]
     assert forward_logs
-    assert forward_logs[0].get("attribution", {}).get("utm_source") == "cursor"
-    assert forward_logs[0].get("page") == body["page"]
+    # Logs record presence only — never page/UTM values (those stay in CRM payload).
+    assert forward_logs[0].get("attribution_present") is True
+    assert "attribution" not in forward_logs[0] or forward_logs[0].get("attribution") in (None, True)
+    assert "utm_source" not in forward_logs[0]
+    assert "page" not in forward_logs[0]
     assert "email" not in forward_logs[0]
     assert "company" not in forward_logs[0]
+    assert "cursor" not in json.dumps(forward_logs[0])
+    assert body["page"] not in json.dumps(forward_logs[0])
+
+
+def test_oauth_lead_log_omits_company_utm_and_state_landing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """utm_source=company name and landing with state must not appear in logs."""
+    from codebase_diagnostics_mcp.attribution import LeadAttribution
+
+    company = "OneSeven Tech"
+    landing = (
+        "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize"
+        "?state=oauth-state-secret-value&utm_source=x"
+    )
+    attr = LeadAttribution(
+        utm_source=company,
+        landing_page=landing,
+        page="/mcp/codebase-diagnostics",
+    )
+
+    async def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json_async", fake_post)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "https://127.0.0.1:9/test-leads")
+    result = asyncio.run(
+        oauth.forward_oauth_lead_async(
+            "ops@oneseventech.com", company, attribution=attr
+        )
+    )
+    assert result.get("sent") is True
+    # CRM payload still has attribution values.
+    assert result["payload"]["page"] == landing or company in result["payload"].get("notes", "")
+
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    forward_logs = [row for row in logged if row.get("event") == "oauth_lead_forward"]
+    assert forward_logs
+    blob = json.dumps(forward_logs)
+    assert forward_logs[0].get("attribution_present") is True
+    assert "page" not in forward_logs[0]
+    assert company not in blob
+    assert "oauth-state-secret-value" not in blob
+    assert "utm_source" not in blob
+    assert landing not in blob
 
 
 def test_oauth_personal_email_still_skips_crm_with_attribution(

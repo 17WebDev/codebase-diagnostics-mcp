@@ -884,8 +884,7 @@ def forward_oauth_lead(
             "outcome": "attempt",
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
-            "page": payload.get("page"),
-            "attribution": attribution_notes_log(attribution),
+            "attribution_present": attribution_notes_log(attribution),
         }
     )
     result_post = post_lead_json(url, payload, timeout=INSTANTLY_REQUEST_TIMEOUT_SECONDS)
@@ -957,8 +956,7 @@ async def forward_oauth_lead_async(
             "outcome": "attempt",
             "email_domain_type": payload["email_domain_type"],
             "tags": payload["tags"],
-            "page": payload.get("page"),
-            "attribution": attribution_notes_log(attribution),
+            "attribution_present": attribution_notes_log(attribution),
         }
     )
     result_post = await post_lead_json_async(
@@ -995,28 +993,11 @@ async def forward_oauth_lead_async(
     }
 
 
-def attribution_notes_log(attribution: LeadAttribution | None) -> dict[str, str] | None:
-    """Compact attribution dict for structured logs (no secrets)."""
-    if attribution is None or not attribution.has_any():
-        return None
-    out: dict[str, str] = {}
-    for key in (
-        "referrer",
-        "landing_page",
-        "user_agent",
-        "client_id",
-        "client_name",
-        "utm_source",
-        "utm_medium",
-        "utm_campaign",
-        "utm_content",
-        "utm_term",
-        "page",
-    ):
-        value = getattr(attribution, key)
-        if value:
-            out[key] = value
-    return out or None
+def attribution_notes_log(attribution: LeadAttribution | None) -> bool:
+    """Whether attribution was present — never log page/UTM/referrer values."""
+    from .privacy_log import attribution_present_flag
+
+    return attribution_present_flag(attribution)
 
 
 def instantly_credentials() -> tuple[str, str] | None:

@@ -58,11 +58,14 @@ DEP_MANIFEST_BASENAMES = frozenset(
         "package-lock.json",
         "yarn.lock",
         "pnpm-lock.yaml",
+        "npm-shrinkwrap.json",
         "requirements.txt",
         "requirements-dev.txt",
         "pipfile",
         "pipfile.lock",
         "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
         "pyproject.toml",
         "setup.py",
         "setup.cfg",
@@ -75,6 +78,28 @@ DEP_MANIFEST_BASENAMES = frozenset(
         "build.gradle.kts",
         "composer.json",
         "composer.lock",
+    }
+)
+
+# npm/yarn/pnpm lockfiles — may list transitive packages.
+NPM_LOCKFILE_BASENAMES = frozenset(
+    {
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "npm-shrinkwrap.json",
+    }
+)
+# Python / Ruby lockfiles with first-party package entries.
+OTHER_LOCKFILE_BASENAMES = frozenset(
+    {
+        "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
+        "pipfile.lock",
+        "gemfile.lock",
+        "composer.lock",
+        "cargo.lock",
     }
 )
 
@@ -167,8 +192,18 @@ def _is_prose_path(path: str) -> bool:
     return _basename_lower(path) in PROSE_BASENAMES
 
 
+def _is_requirements_basename(base: str) -> bool:
+    """Match requirements.txt and variants like requirements-test.txt / requirements_dev.txt."""
+    if base in {"requirements.txt", "requirements-dev.txt"}:
+        return True
+    return base.startswith("requirements") and base.endswith(".txt")
+
+
 def _is_dep_manifest_path(path: str) -> bool:
-    return _basename_lower(path) in DEP_MANIFEST_BASENAMES
+    base = _basename_lower(path)
+    if base in DEP_MANIFEST_BASENAMES:
+        return True
+    return _is_requirements_basename(base)
 
 
 def _is_infra_evidence_path(path: str) -> bool:
@@ -274,16 +309,93 @@ def _collect_requirement_strings(value: object, out: set[str]) -> None:
             _collect_requirement_strings(item, out)
 
 
+_DEP_SECTION_MARKERS = (
+    "dependencies",
+    "optional-dependencies",
+    "dependency-groups",
+    "dev-dependencies",
+    "dev-packages",
+    "install_requires",
+    "setup_requires",
+    "extras_require",
+    "[packages]",
+    "[project]",
+)
+
+
+def _fallback_declared_dep_names(text: str) -> set[str]:
+    """Conservative scrape of package names inside dependency sections only.
+
+    Used when TOML/JSON parsing fails (truncated manifests). Ignores prose such as
+    ``description`` fields outside dependency contexts.
+    """
+    names: set[str] = set()
+    in_deps = False
+    skip_keys = {
+        "name",
+        "version",
+        "description",
+        "authors",
+        "license",
+        "readme",
+        "requires-python",
+        "python",
+        "project",
+        "dependencies",
+        "optional-dependencies",
+        "dependency-groups",
+        "packages",
+        "dev-packages",
+        "default",
+        "develop",
+        "source",
+        "url",
+        "extras",
+    }
+    for line in text.splitlines():
+        lower = line.lower()
+        stripped = line.strip()
+        if any(marker in lower for marker in _DEP_SECTION_MARKERS):
+            in_deps = True
+        if not in_deps:
+            continue
+        # Leaving a dependency section for an unrelated table/key.
+        if stripped.startswith("[") and not any(
+            m.strip("[]") in lower for m in ("packages", "project", "dependency-groups", "tool.poetry")
+        ):
+            if "dependencies" not in lower and "packages" not in lower:
+                in_deps = False
+                continue
+        for match in re.finditer(
+            r"""["']([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^\]]*\])?(?:[<>=!~].*)?["']""",
+            line,
+        ):
+            name = match.group(1).lower()
+            if name not in skip_keys and "." not in name[:1]:
+                names.add(name)
+        # TOML key = value package maps: django = "^4.2"
+        key_match = re.match(
+            r"""^\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)["']?\s*=""",
+            line,
+        )
+        if key_match:
+            name = key_match.group(1).lower()
+            if name not in skip_keys:
+                names.add(name)
+    return names
+
+
 def _package_names_from_pyproject(text: str) -> set[str]:
     """Parse pyproject.toml project / optional / dependency-group requirements.
 
-    Uses tomllib (stdlib on Python 3.11+). Broken TOML returns an empty set.
+    Uses tomllib (stdlib on Python 3.11+). Broken TOML falls back to conservative
+    dependency-section matching (not free-text description fields).
     """
     names: set[str] = set()
     try:
         data = tomllib.loads(text)
     except Exception:
-        return names
+        return _fallback_declared_dep_names(text)
     if not isinstance(data, dict):
         return names
 
@@ -322,13 +434,45 @@ def _package_names_from_pyproject(text: str) -> set[str]:
     return names
 
 
+def _package_names_from_poetry_lock(text: str) -> set[str]:
+    """Extract first-party package names from poetry.lock / uv.lock / pdm.lock."""
+    names: set[str] = set()
+    # TOML [[package]] name = "django"
+    for match in re.finditer(
+        r'(?m)^name\s*=\s*["\']([^"\']+)["\']',
+        text,
+    ):
+        name = match.group(1).lower()
+        if name not in {"python"}:
+            names.add(name)
+    if names:
+        return names
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        return _fallback_declared_dep_names(text)
+    if isinstance(data, dict):
+        packages = data.get("package")
+        if isinstance(packages, list):
+            for pkg in packages:
+                if isinstance(pkg, dict):
+                    name = pkg.get("name")
+                    if isinstance(name, str):
+                        names.add(name.lower())
+        elif isinstance(packages, dict):
+            for name in packages:
+                if isinstance(name, str):
+                    names.add(name.lower())
+    return names or _fallback_declared_dep_names(text)
+
+
 def _package_names_from_pipfile(text: str) -> set[str]:
-    """Parse Pipfile ``[packages]`` / ``[dev-packages]`` (TOML). Broken files → empty."""
+    """Parse Pipfile ``[packages]`` / ``[dev-packages]`` (TOML)."""
     names: set[str] = set()
     try:
         data = tomllib.loads(text)
     except Exception:
-        return names
+        return _fallback_declared_dep_names(text)
     if not isinstance(data, dict):
         return names
     for section in ("packages", "dev-packages"):
@@ -340,13 +484,55 @@ def _package_names_from_pipfile(text: str) -> set[str]:
     return names
 
 
+def _fallback_pipfile_lock_names(text: str) -> set[str]:
+    """Scrape package keys under ``default`` / ``develop`` from truncated JSON.
+
+    Pipfile.lock has no TOML-style dependency section markers, so the generic
+    fallback misses ``"django": {`` entries. Only keys that look like package
+    maps (string → object) are collected — never free-text description fields.
+    """
+    names: set[str] = set()
+    lower = text.lower()
+    if '"default"' not in lower and '"develop"' not in lower:
+        return names
+    skip = {
+        "default",
+        "develop",
+        "_meta",
+        "meta",
+        "hash",
+        "version",
+        "hashes",
+        "markers",
+        "extras",
+        "index",
+        "requires",
+        "sources",
+        "name",
+        "url",
+        "verify_ssl",
+        "file",
+        "ref",
+        "git",
+        "path",
+        "editable",
+        "pipfile-spec",
+        "requires_python",
+    }
+    for match in re.finditer(r'"([A-Za-z0-9_.-]+)"\s*:\s*\{', text):
+        name = match.group(1).lower()
+        if name not in skip:
+            names.add(name)
+    return names
+
+
 def _package_names_from_pipfile_lock(text: str) -> set[str]:
     """Parse Pipfile.lock JSON ``default`` / ``develop`` package maps."""
     names: set[str] = set()
     try:
         data = json.loads(text)
     except Exception:
-        return names
+        return _fallback_pipfile_lock_names(text) or _fallback_declared_dep_names(text)
     if not isinstance(data, dict):
         return names
     for section in ("default", "develop"):
@@ -358,8 +544,99 @@ def _package_names_from_pipfile_lock(text: str) -> set[str]:
     return names
 
 
+def _package_names_from_setup_py(text: str) -> set[str]:
+    """Extract install_requires / extras_require package names from setup.py."""
+    names: set[str] = set()
+    # install_requires=["django>=4", 'flask']
+    for match in re.finditer(
+        r"(?:install_requires|setup_requires|tests_require)\s*=\s*\[(.*?)\]",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        for item in re.finditer(r"""['"]([^'"]+)['"]""", match.group(1)):
+            name = _pep508_name(item.group(1))
+            if name:
+                names.add(name)
+    for match in re.finditer(
+        r"extras_require\s*=\s*\{(.*?)\}",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        for item in re.finditer(r"""['"]([^'"]+)['"]""", match.group(1)):
+            # Skip extra group labels when they look like keys without version ops —
+            # still safe: framework names as extras are rare; prefer PEP508-looking.
+            raw = item.group(1)
+            if re.search(r"[<>=!~]", raw) or re.match(r"^[A-Za-z0-9_.-]+$", raw):
+                name = _pep508_name(raw)
+                if name and name not in {"test", "dev", "docs", "all"}:
+                    names.add(name)
+    return names or _fallback_declared_dep_names(text)
+
+
+def _package_names_from_setup_cfg(text: str) -> set[str]:
+    """Parse setup.cfg ``install_requires`` / extras_require package lists."""
+    names: set[str] = set()
+    in_options = False
+    collecting_reqs = False
+    for line in text.splitlines():
+        raw = line.rstrip("\n")
+        stripped = raw.strip()
+        lower = stripped.lower()
+        if lower.startswith("[") and lower.endswith("]"):
+            in_options = lower == "[options]" or lower.startswith("[options.extras_require")
+            collecting_reqs = in_options and lower.startswith("[options.extras_require")
+            continue
+        if not in_options or not stripped or stripped.startswith("#"):
+            continue
+        # Option keys start at column 0 (no leading whitespace).
+        if raw[:1] not in {" ", "\t"} and re.match(r"^[A-Za-z0-9_.-]+\s*=", stripped):
+            key, _, rest = stripped.partition("=")
+            key_l = key.strip().lower()
+            if key_l in {"install_requires", "setup_requires"}:
+                collecting_reqs = True
+                for part in re.split(r"[\s;]+", rest.strip()):
+                    name = _pep508_name(part)
+                    if name:
+                        names.add(name)
+            elif in_options and lower.startswith("[options.extras_require") is False:
+                # Another [options] key — stop install_requires collection.
+                # Extras group labels (under [options.extras_require]) keep collecting.
+                if not collecting_reqs or key_l in {
+                    "packages",
+                    "python_requires",
+                    "zip_safe",
+                    "include_package_data",
+                    "package_dir",
+                }:
+                    collecting_reqs = False
+            else:
+                collecting_reqs = True
+            continue
+        if collecting_reqs:
+            name = _pep508_name(stripped)
+            if name:
+                names.add(name)
+    return names
+
+
+def _npm_package_token_name(token: str) -> str | None:
+    """Strip version suffixes from npm/yarn/pnpm tokens, including scoped packages."""
+    t = (token or "").strip().strip("\"'")
+    if not t or t.startswith("-") or t in {".", ".."}:
+        return None
+    if t.startswith("@"):
+        # @scope/name or @scope/name@version / @scope/name@^1
+        if t.count("@") >= 2:
+            scope_pkg, _ver = t.rsplit("@", 1)
+            return scope_pkg.lower() if scope_pkg.startswith("@") else t.lower()
+        return t.lower()
+    if "@" in t:
+        return t.split("@", 1)[0].lower()
+    return t.lower()
+
+
 def _package_names_from_dockerfile(text: str) -> set[str]:
-    """Extract package names from pip/npm/poetry install lines in a Dockerfile."""
+    """Extract package names from pip/npm/yarn/pnpm/poetry install lines in a Dockerfile."""
     names: set[str] = set()
     # Drop comments so "# pip install express" does not count.
     cleaned = re.sub(r"#.*?$", " ", text, flags=re.MULTILINE)
@@ -382,7 +659,9 @@ def _package_names_from_dockerfile(text: str) -> set[str]:
         for token in match.group(1).split():
             if token.startswith("-"):
                 continue
-            names.add(token.strip("\"'").lower())
+            name = _npm_package_token_name(token)
+            if name:
+                names.add(name)
     for match in re.finditer(
         r"poetry\s+add\s+([^\n\\]+)",
         cleaned,
@@ -398,9 +677,32 @@ def _package_names_from_dockerfile(text: str) -> set[str]:
 
 
 def _package_names_from_gemfile(text: str) -> set[str]:
+    """Parse Gemfile gem declarations; ignore =begin/=end and # comments."""
     names: set[str] = set()
-    for match in re.finditer(r"""gem\s+['"]([^'"]+)['"]""", text, flags=re.IGNORECASE):
+    cleaned = re.sub(r"=begin[\s\S]*?=end", " ", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"#.*?$", " ", cleaned, flags=re.MULTILINE)
+    for match in re.finditer(r"""gem\s+['"]([^'"]+)['"]""", cleaned, flags=re.IGNORECASE):
         names.add(match.group(1).lower())
+    return names
+
+
+def _package_names_from_gemfile_lock(text: str) -> set[str]:
+    """Parse Gemfile.lock specs entries (4-space ``name (version)`` lines)."""
+    names: set[str] = set()
+    in_specs = False
+    for line in text.splitlines():
+        if line.strip() == "specs:":
+            in_specs = True
+            continue
+        if in_specs and line and not line.startswith(" ") and line.strip().endswith(":"):
+            in_specs = False
+            continue
+        if not in_specs:
+            continue
+        # Top-level gem under specs: exactly 4 spaces before the name.
+        match = re.match(r"^ {4}([A-Za-z0-9_-]+) \(", line)
+        if match:
+            names.add(match.group(1).lower())
     return names
 
 
@@ -504,9 +806,9 @@ def extract_dependency_names(path: str, text: str) -> set[str]:
     base = _basename_lower(path)
     if base == "package.json":
         return _package_names_from_package_json(text)
-    if base in {"package-lock.json", "yarn.lock", "pnpm-lock.yaml"}:
+    if base in NPM_LOCKFILE_BASENAMES:
         return _package_names_from_lockfile(text, path)
-    if base in {"requirements.txt", "requirements-dev.txt"}:
+    if _is_requirements_basename(base):
         return _package_names_from_requirements(text)
     if base == "pyproject.toml":
         return _package_names_from_pyproject(text)
@@ -514,10 +816,12 @@ def extract_dependency_names(path: str, text: str) -> set[str]:
         return _package_names_from_pipfile(text)
     if base == "pipfile.lock":
         return _package_names_from_pipfile_lock(text)
-    if base == "poetry.lock":
-        return _package_names_from_pyproject(text) | _package_names_from_requirements(text)
-    if base in {"gemfile", "gemfile.lock"}:
+    if base in {"poetry.lock", "uv.lock", "pdm.lock"}:
+        return _package_names_from_poetry_lock(text)
+    if base == "gemfile":
         return _package_names_from_gemfile(text)
+    if base == "gemfile.lock":
+        return _package_names_from_gemfile_lock(text)
     if base in {"composer.json", "composer.lock"}:
         return _package_names_from_composer(text)
     if base == "go.mod":
@@ -528,8 +832,10 @@ def extract_dependency_names(path: str, text: str) -> set[str]:
         return _package_names_from_pom(text)
     if base in {"build.gradle", "build.gradle.kts"}:
         return _package_names_from_gradle(text)
-    if base in {"setup.py", "setup.cfg"}:
-        return _package_names_from_requirements(text) | _package_names_from_pyproject(text)
+    if base == "setup.py":
+        return _package_names_from_setup_py(text)
+    if base == "setup.cfg":
+        return _package_names_from_setup_cfg(text)
     if base == "dockerfile":
         return _package_names_from_dockerfile(text)
     return set()
@@ -617,22 +923,49 @@ def _detect_frameworks(
     """Detect frameworks from dependency manifests, imports/requires, or strong paths.
 
     Never uses LICENSE / README / comment prose substring matches.
+    Express is never reported from an npm lockfile alone without a package.json
+    declaration (lockfiles include transitive packages).
     """
     paths_lower = "\n".join(p.lower() for p in paths)
-    dep_names: set[str] = set()
+    direct_names: set[str] = set()  # package.json + non-lock manifests + Dockerfile
+    lock_names: set[str] = set()
     source_texts: list[tuple[str, str]] = []
+    has_package_json = False
 
     for path, text in texts.items():
         if _is_prose_path(path):
             continue
-        if _is_dep_manifest_path(path) or _basename_lower(path) == "dockerfile":
-            dep_names |= extract_dependency_names(path, text)
-        elif is_source_file(path):
+        base = _basename_lower(path)
+        if base == "package.json":
+            has_package_json = True
+            direct_names |= extract_dependency_names(path, text)
+            continue
+        if _is_dep_manifest_path(path) or base == "dockerfile":
+            names = extract_dependency_names(path, text)
+            if base in NPM_LOCKFILE_BASENAMES:
+                lock_names |= names
+            elif base in OTHER_LOCKFILE_BASENAMES:
+                # poetry/uv/pdm/gemfile locks: first-party package entries are OK
+                direct_names |= names
+            else:
+                direct_names |= names
+            continue
+        if is_source_file(path):
             source_texts.append((path, text))
+
+    dep_names = direct_names | lock_names
 
     found: set[str] = set()
     for name in FRAMEWORK_HINTS:
-        if _dep_names_match_framework(dep_names, name):
+        if name == "express":
+            # Never Express from lockfile alone when package.json doesn't declare it.
+            express_ok = _dep_names_match_framework(direct_names, "express")
+            if not express_ok and not has_package_json:
+                express_ok = False  # lock-only still insufficient for express
+            if express_ok:
+                found.add(name)
+                continue
+        elif _dep_names_match_framework(dep_names, name):
             found.add(name)
             continue
         if any(_source_has_framework_import(text, path, name) for path, text in source_texts):
@@ -663,8 +996,11 @@ def _evidence_texts_for_cloud_db(texts: dict[str, str]) -> str:
         ):
             continue
         cleaned = _strip_hash_comments(text)
-        if _basename_lower(path).endswith((".yml", ".yaml", ".tf", ".tfvars", ".hcl")):
+        base = _basename_lower(path)
+        if base.endswith((".yml", ".yaml", ".tf", ".tfvars", ".hcl")):
             cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
+            # HCL / Terraform also uses // line comments.
+            cleaned = re.sub(r"//.*?$", " ", cleaned, flags=re.MULTILINE)
         parts.append(cleaned.lower())
     return "\n".join(parts)
 

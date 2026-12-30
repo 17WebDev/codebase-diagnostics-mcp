@@ -210,6 +210,123 @@ def test_pyproject_broken_toml_does_not_raise() -> None:
     assert result["frameworks"] == []
 
 
+def test_poetry_lock_django_flask_fastapi() -> None:
+    for pkg, framework in (
+        ("django", "django"),
+        ("flask", "flask"),
+        ("fastapi", "fastapi"),
+    ):
+        text = f'[[package]]\nname = "{pkg}"\nversion = "1.0.0"\ndescription = "unrelated"\n'
+        result = _detect_from_paths_and_text(["poetry.lock"], {"poetry.lock": text})
+        assert framework in result["frameworks"], pkg
+
+
+def test_uv_lock_and_pdm_lock_fastapi() -> None:
+    text = '[[package]]\nname = "fastapi"\nversion = "0.110.0"\n'
+    assert "fastapi" in _detect_from_paths_and_text(["uv.lock"], {"uv.lock": text})["frameworks"]
+    assert "fastapi" in _detect_from_paths_and_text(["pdm.lock"], {"pdm.lock": text})["frameworks"]
+
+
+def test_setup_py_and_setup_cfg_django() -> None:
+    setup_py = "from setuptools import setup\nsetup(install_requires=['django>=4.2', 'flask'])\n"
+    assert "django" in _detect_from_paths_and_text(["setup.py"], {"setup.py": setup_py})["frameworks"]
+    assert "flask" in _detect_from_paths_and_text(["setup.py"], {"setup.py": setup_py})["frameworks"]
+    cfg = "[options]\ninstall_requires =\n    django>=4.2\n"
+    assert "django" in _detect_from_paths_and_text(["setup.cfg"], {"setup.cfg": cfg})["frameworks"]
+
+
+def test_requirements_variant_flask() -> None:
+    result = _detect_from_paths_and_text(
+        ["requirements-test.txt"],
+        {"requirements-test.txt": "flask==3.0.0\n"},
+    )
+    assert "flask" in result["frameworks"]
+
+
+def test_gemfile_lock_rails_root_and_nested() -> None:
+    lock = """\
+GEM
+  remote: https://rubygems.org/
+  specs:
+    actionpack (7.1.0)
+    rails (7.1.0)
+      actionpack (= 7.1.0)
+"""
+    assert "rails" in _detect_from_paths_and_text(["Gemfile.lock"], {"Gemfile.lock": lock})["frameworks"]
+    assert (
+        "rails"
+        in _detect_from_paths_and_text(
+            ["services/Gemfile.lock"], {"services/Gemfile.lock": lock}
+        )["frameworks"]
+    )
+
+
+def test_truncated_pyproject_declares_django_not_description() -> None:
+    broken = '[project\ndescription = "learn django the hard way"\ndependencies = ["django>=4.2"'
+    result = _detect_from_paths_and_text(["pyproject.toml"], {"pyproject.toml": broken})
+    assert "django" in result["frameworks"]
+    prose_only = '[project\nname = "x"\ndescription = "A django tutorial for beginners"\n'
+    assert (
+        _detect_from_paths_and_text(["pyproject.toml"], {"pyproject.toml": prose_only})["frameworks"]
+        == []
+    )
+
+
+def test_truncated_pipfile_lock_declares_django() -> None:
+    broken = '{"default": {"django": {"version": "==4.2.0"}, "requests"'
+    result = _detect_from_paths_and_text(["Pipfile.lock"], {"Pipfile.lock": broken})
+    assert "django" in result["frameworks"]
+
+
+def test_dockerfile_npm_install_express_version_suffix() -> None:
+    docker = "FROM node:20\nRUN npm install express@4 lodash\n"
+    result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+    assert "express" in result["frameworks"]
+    assert "react" not in result["frameworks"]
+    scoped = "FROM node:20\nRUN yarn add @nestjs/core@10.0.0\n"
+    names = extract_dependency_names("Dockerfile", scoped)
+    assert "@nestjs/core" in names
+
+
+def test_express_not_from_lockfile_alone_without_package_json_decl() -> None:
+    lock = json.dumps(
+        {
+            "packages": {
+                "": {},
+                "node_modules/express": {"version": "4.18.2"},
+                "node_modules/inherits": {"version": "2.0.4"},
+            }
+        }
+    )
+    pkg = json.dumps({"name": "app", "dependencies": {"inherits": "^2.0.4"}})
+    result = _detect_from_paths_and_text(
+        ["package.json", "package-lock.json"],
+        {"package.json": pkg, "package-lock.json": lock},
+    )
+    assert "express" not in result["frameworks"]
+    pkg2 = json.dumps({"name": "app", "dependencies": {"express": "^4.18.2"}})
+    result2 = _detect_from_paths_and_text(
+        ["package.json", "package-lock.json"],
+        {"package.json": pkg2, "package-lock.json": lock},
+    )
+    assert "express" in result2["frameworks"]
+
+
+def test_gemfile_begin_end_comment_rails_ignored() -> None:
+    gemfile = "=begin\ngem 'rails'\n=end\ngem 'rake'\n"
+    result = _detect_from_paths_and_text(["Gemfile"], {"Gemfile": gemfile})
+    assert "rails" not in result["frameworks"]
+
+
+def test_terraform_double_slash_gcp_comment_ignored() -> None:
+    result = _detect_from_paths_and_text(
+        ["infra/main.tf"],
+        {"infra/main.tf": 'provider "aws" {}\n// gcp leftover comment\n'},
+    )
+    assert "aws" in result["cloud_infra"]
+    assert "gcp" not in result["cloud_infra"]
+
+
 def test_aws_from_terraform_not_comment() -> None:
     result = _detect_from_paths_and_text(
         ["infra/main.tf"],

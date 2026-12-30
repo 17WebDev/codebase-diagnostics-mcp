@@ -6,12 +6,9 @@ block or fail the signup HTTP path.
 
 from __future__ import annotations
 
-import json
 import logging
+import math
 import os
-import re
-import secrets
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -19,18 +16,15 @@ from typing import Any
 
 import httpx
 
+from .privacy_log import (  # noqa: F401 — re-export for existing imports
+    install_privacy_log_filters,
+    new_event_id,
+    privacy_log_event,
+    redact_sensitive_text,
+)
 from .security import WEBHOOK_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
-
-# Redact credential-bearing query params from access logs / exception messages.
-_SENSITIVE_QUERY_RE = re.compile(
-    r"([?&](?:key|api_key|apikey|token|access_token|id_token|refresh_token|"
-    r"code|password|secret|authorization|auth|client_secret|session|session_id|"
-    r"csrf|csrf_token|code_challenge|code_verifier)=)([^&\s\"']+)",
-    re.IGNORECASE,
-)
-_EMAIL_IN_TEXT_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
 
 # Documented production destination — never used as an implicit fallback.
 INTENDED_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
@@ -64,7 +58,7 @@ class LeadRetryJob:
     payload: dict[str, Any]
     attempt: int = 0
     next_at: float = field(default_factory=time.time)
-    event_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    event_id: str = field(default_factory=new_event_id)
 
 
 _retry_queue: list[LeadRetryJob] = []
@@ -78,65 +72,6 @@ def reset_lead_delivery_for_tests() -> None:
     with _retry_lock:
         _retry_queue.clear()
         _retry_worker_started = False
-
-
-def new_event_id() -> str:
-    return secrets.token_urlsafe(12)
-
-
-def privacy_log_event(payload: dict[str, Any]) -> None:
-    """Emit one structured JSON log line (callers must omit key/email/company)."""
-    line = json.dumps({"ts": time.time(), **payload}, default=str, separators=(",", ":"))
-    print(line, file=sys.stdout, flush=True)
-
-
-def redact_sensitive_text(text: str) -> str:
-    """Strip credential query values and bare emails from log/exception text."""
-    if not text:
-        return text
-    out = _SENSITIVE_QUERY_RE.sub(r"\1[redacted]", text)
-    out = _EMAIL_IN_TEXT_RE.sub("[redacted-email]", out)
-    return out
-
-
-class RedactSensitiveLogFilter(logging.Filter):
-    """Logging filter that redacts keys/tokens in URLs and emails in log records."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            if isinstance(record.msg, str):
-                record.msg = redact_sensitive_text(record.msg)
-            if record.args:
-                if isinstance(record.args, dict):
-                    record.args = {
-                        k: redact_sensitive_text(v) if isinstance(v, str) else v
-                        for k, v in record.args.items()
-                    }
-                elif isinstance(record.args, tuple):
-                    record.args = tuple(
-                        redact_sensitive_text(a) if isinstance(a, str) else a
-                        for a in record.args
-                    )
-        except Exception:
-            pass
-        return True
-
-
-_access_filter_installed = False
-_access_filter_lock = threading.Lock()
-
-
-def install_privacy_log_filters() -> None:
-    """Attach redaction filters to root and uvicorn access loggers (idempotent)."""
-    global _access_filter_installed
-    with _access_filter_lock:
-        if _access_filter_installed:
-            return
-        filt = RedactSensitiveLogFilter()
-        logging.getLogger().addFilter(filt)
-        for name in ("uvicorn", "uvicorn.access", "uvicorn.error", "asyncio"):
-            logging.getLogger(name).addFilter(filt)
-        _access_filter_installed = True
 
 
 def resolve_lead_webhook_url() -> str | None:
@@ -163,15 +98,31 @@ def resolve_lead_webhook_url() -> str | None:
 
 
 def _parse_retry_after(headers: httpx.Headers) -> float | None:
+    """Parse Retry-After seconds. NaN/inf/negative/invalid → None (use backoff)."""
     value = headers.get("Retry-After") or headers.get("retry-after")
     if not value:
         return None
     try:
         seconds = float(str(value).strip())
-    except ValueError:
+    except (TypeError, ValueError):
         return None
-    if seconds < 0:
+    # float("NaN") / float("inf") succeed but must not shorten or break backoff.
+    if not math.isfinite(seconds) or seconds < 0:
         return None
+    return min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+
+def _normalize_retry_delay(delay: float | None, *, attempt: int) -> float:
+    """Finite non-negative delay, else exponential backoff for ``attempt``."""
+    backoff = BASE_RETRY_BACKOFF_SECONDS * (2**attempt)
+    if delay is None:
+        return min(backoff, MAX_RETRY_AFTER_SECONDS)
+    try:
+        seconds = float(delay)
+    except (TypeError, ValueError):
+        return min(backoff, MAX_RETRY_AFTER_SECONDS)
+    if not math.isfinite(seconds) or seconds < 0:
+        return min(backoff, MAX_RETRY_AFTER_SECONDS)
     return min(seconds, MAX_RETRY_AFTER_SECONDS)
 
 
@@ -262,8 +213,7 @@ def enqueue_lead_retry(
     """Queue a background retry. Safe to call from the signup path (non-blocking)."""
     if attempt >= MAX_LEAD_RETRY_ATTEMPTS:
         return
-    wait = BASE_RETRY_BACKOFF_SECONDS * (2**attempt) if delay is None else delay
-    wait = min(max(0.0, wait), MAX_RETRY_AFTER_SECONDS)
+    wait = _normalize_retry_delay(delay, attempt=attempt)
     job = LeadRetryJob(
         url=url,
         payload=payload,
@@ -297,9 +247,20 @@ def _schedule_retry(job: LeadRetryJob) -> None:
     global _retry_worker_started
     with _retry_lock:
         if len(_retry_queue) >= MAX_LEAD_RETRY_QUEUE:
-            logger.warning(
-                "lead_webhook_retry_dropped event_id=%s reason=queue_full",
+            # Cap stays; each drop must be visible (no email/company/page/payload).
+            logger.error(
+                "lead_webhook_retry_dropped event_id=%s reason=queue_full queue_size=%s",
                 job.event_id,
+                MAX_LEAD_RETRY_QUEUE,
+            )
+            privacy_log_event(
+                {
+                    "event": "lead_webhook_retry_dropped",
+                    "event_id": job.event_id,
+                    "outcome": "dropped",
+                    "reason": "queue_full",
+                    "queue_size": MAX_LEAD_RETRY_QUEUE,
+                }
             )
             return
         _retry_queue.append(job)
