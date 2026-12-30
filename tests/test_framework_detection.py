@@ -278,6 +278,13 @@ def test_truncated_pipfile_lock_declares_django() -> None:
     assert "django" in result["frameworks"]
 
 
+def test_truncated_pipfile_lock_cut_off_after_django_key() -> None:
+    """Cut off right after ``"django":`` (no opening brace) still detects Django."""
+    broken = '{"default": {"django":'
+    result = _detect_from_paths_and_text(["Pipfile.lock"], {"Pipfile.lock": broken})
+    assert "django" in result["frameworks"]
+
+
 def test_dockerfile_npm_install_express_version_suffix() -> None:
     docker = "FROM node:20\nRUN npm install express@4 lodash\n"
     result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
@@ -288,7 +295,82 @@ def test_dockerfile_npm_install_express_version_suffix() -> None:
     assert "@nestjs/core" in names
 
 
+def test_dockerfile_multiline_backslash_npm_and_pip() -> None:
+    docker = (
+        "FROM node:20\n"
+        "RUN npm install \\\n"
+        "    express@4 \\\n"
+        "    lodash\n"
+        "RUN pip install \\\n"
+        "    django>=4.2 \\\n"
+        "    uvicorn\n"
+    )
+    result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+    assert "express" in result["frameworks"]
+    assert "django" in result["frameworks"]
+
+
+def test_dockerfile_multiline_with_comments_blanks_crlf_and_and() -> None:
+    docker = (
+        "FROM python:3.12\r\n"
+        "RUN pip install \\\r\n"
+        "\r\n"
+        "    # continued after blank + comment\r\n"
+        "    fastapi==0.110.0 && \\\r\n"
+        "    npm install \\\r\n"
+        "    express@4\r\n"
+        "RUN bun add \\\r\n"
+        "    # ignore this line\r\n"
+        "    @nestjs/core@10.0.0\r\n"
+    )
+    result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+    assert "fastapi" in result["frameworks"]
+    assert "express" in result["frameworks"]
+    names = extract_dependency_names("Dockerfile", docker)
+    assert "@nestjs/core" in names
+
+
+def test_dockerfile_json_exec_form_installs() -> None:
+    docker = (
+        "FROM node:20\n"
+        'RUN ["npm","install","express@4"]\n'
+        'RUN ["pip","install","django[argon2]==4.2"]\n'
+        'RUN ["/usr/bin/yarn","add","@nestjs/core@10.0.0"]\n'
+        'RUN ["uv","pip","install","flask"]\n'
+        'RUN ["poetry","add","fastapi"]\n'
+        "RUN [not-json\n"
+    )
+    result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+    assert "express" in result["frameworks"]
+    assert "django" in result["frameworks"]
+    assert "flask" in result["frameworks"]
+    assert "fastapi" in result["frameworks"]
+    names = extract_dependency_names("Dockerfile", docker)
+    assert "@nestjs/core" in names
+    # Dangling backslash at EOF must not raise; packages before ``\\`` still count.
+    eof = "FROM node:20\nRUN npm install express@4 \\\n"
+    assert "express" in _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": eof})["frameworks"]
+
+
+def test_dockerfile_ignores_comments_echo_and_name_prefixes() -> None:
+    docker = (
+        "FROM python:3.12\n"
+        "# RUN pip install django\n"
+        "# RUN npm install express\n"
+        'RUN echo "pip install django && npm install express"\n'
+        "LABEL description=\"pip install flask\"\n"
+        "RUN pip install django-filter\n"
+    )
+    result = _detect_from_paths_and_text(["Dockerfile"], {"Dockerfile": docker})
+    assert "django" not in result["frameworks"]
+    assert "express" not in result["frameworks"]
+    assert "flask" not in result["frameworks"]
+    names = extract_dependency_names("Dockerfile", docker)
+    assert "django-filter" in names
+
+
 def test_express_not_from_lockfile_alone_without_package_json_decl() -> None:
+    """Express in package-lock only is intentional non-detection (may be transitive)."""
     lock = json.dumps(
         {
             "packages": {
@@ -298,6 +380,9 @@ def test_express_not_from_lockfile_alone_without_package_json_decl() -> None:
             }
         }
     )
+    # Lockfile alone — no package.json — must not report Express.
+    alone = _detect_from_paths_and_text(["package-lock.json"], {"package-lock.json": lock})
+    assert "express" not in alone["frameworks"]
     pkg = json.dumps({"name": "app", "dependencies": {"inherits": "^2.0.4"}})
     result = _detect_from_paths_and_text(
         ["package.json", "package-lock.json"],
