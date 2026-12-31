@@ -13,12 +13,12 @@ brief.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ..untrusted import (
-    UNTRUSTED_DATA_NOTICE,
     format_untrusted_for_html,
     format_untrusted_plain,
 )
@@ -171,6 +171,44 @@ def _wrap(text: str, font: str, size: float, width: float) -> list[str]:
     return lines or [""]
 
 
+# Path-like tokens (unix/windows) — strip from leadership titles/actions.
+_PATH_TOKEN_RE = re.compile(
+    r"(?:`[^`]+`)|"
+    r"(?:(?<=\s)|^|(?<=[:(\['\"]))"
+    r"(?:(?:\.{1,2}/)|(?:[A-Za-z]:\\)|/)"
+    r"[\w./\\+-]+"
+    r"|(?:(?<=\s)|^)"
+    r"[\w.-]+(?:/[\w.-]+){1,}/\S*"
+)
+
+# Plain-English leadership titles when the raw finding title is path-heavy.
+LEADERSHIP_TITLES = {
+    "legacy_hotspot": "Legacy code still in the critical path",
+    "file_bloat": "Oversized modules slowing change",
+    "repo_structure": "Repository structure is hard to navigate",
+    "todo_density": "Deferred work is piling up in the code",
+    "outdated_dependencies": "Dependencies are drifting without lock-in",
+    "complexity_hotspot": "Complex modules raising change risk",
+    "license_risk": "License exposure that can block deals",
+    "wrapper_indicator": "Thin wrappers may hide vendor lock-in",
+    "ai_generated_indicator": "Unreviewed generated code in the tree",
+    "architecture_context": "Architecture gaps slowing delivery",
+    "keep_vs_rewrite": "Keep-vs-rewrite decision needs clarity",
+    "risk_factor": "Material delivery risk factors",
+    "coverage_gap": "Important paths ship without tests",
+    "ci_workflow": "Continuous integration is missing or weak",
+    "brittle_flaky_signal": "Flaky tests eroding trust in CI",
+    "untested_critical_path": "Critical customer paths lack tests",
+    "bus_factor": "Delivery knowledge concentrated in too few people",
+    "cycle_time": "Change cycle time is too long",
+    "deployment_frequency": "Releases are too infrequent",
+    "languages": "Language footprint is unclear for hiring",
+    "dependencies": "Dependency landscape is opaque",
+    "cloud_infra": "Infrastructure posture needs attention",
+    "security": "Security gaps that can become incidents",
+}
+
+
 def _plain_title(title: str | None) -> str:
     text = format_untrusted_plain(title or "")
     for prefix in ("[DEMO] ", "[DEMO]"):
@@ -179,12 +217,60 @@ def _plain_title(title: str | None) -> str:
     return text
 
 
+def _contains_path(text: str) -> bool:
+    if not text:
+        return False
+    if "/" in text or "\\" in text:
+        return True
+    if "`" in text and any(ch in text for ch in "./\\"):
+        return True
+    return bool(_PATH_TOKEN_RE.search(text))
+
+
+def _strip_paths(text: str) -> str:
+    """Remove raw file/dir paths so leadership copy stays plain English."""
+    cleaned = _PATH_TOKEN_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -–—:,.")
+    return cleaned
+
+
+def _leadership_title(finding: dict[str, Any]) -> str:
+    """Prefer plain-English titles; never surface raw file paths."""
+    cat = str(finding.get("category") or "")
+    raw = _plain_title(finding.get("title"))
+    if raw and not _contains_path(raw):
+        return raw
+    if cat in LEADERSHIP_TITLES:
+        return LEADERSHIP_TITLES[cat]
+    stripped = _strip_paths(raw)
+    if stripped and not _contains_path(stripped):
+        return stripped
+    if cat:
+        return cat.replace("_", " ").capitalize()
+    return "Codebase risk needing attention"
+
+
+def _leadership_action(text: str | None) -> str:
+    """Plain-English action line without embedded file paths."""
+    action = format_untrusted_plain(text or "")
+    if not action:
+        return ""
+    if _contains_path(action):
+        cleaned = _strip_paths(action)
+        # Soften leftover path debris into generic wording.
+        cleaned = re.sub(r"\b(file|path|module)\b\s*$", "the affected code", cleaned, flags=re.I)
+        if cleaned and not _contains_path(cleaned):
+            return cleaned
+        return "Review and remediate the affected code with the team."
+    return action
+
+
 def _business_impact(finding: dict[str, Any]) -> str:
     cat = str(finding.get("category") or "")
     if cat in BUSINESS_IMPACT:
         return BUSINESS_IMPACT[cat]
-    detail = format_untrusted_plain(finding.get("detail") or "")
-    if detail:
+    detail = _strip_paths(format_untrusted_plain(finding.get("detail") or ""))
+    if detail and not _contains_path(detail):
         return detail if len(detail) <= 140 else detail[:137] + "..."
     return "This issue increases delivery risk, cost, or operational drag."
 
@@ -301,7 +387,7 @@ def _top_risks(findings: list[dict[str, Any]], limit: int = 5) -> list[dict[str,
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for f in ordered:
-        title = _plain_title(f.get("title"))
+        title = _leadership_title(f)
         key = title.lower()
         if not title or key in seen:
             continue
@@ -323,7 +409,7 @@ def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit
     actions: list[str] = []
     seen: set[str] = set()
     for row in rep.get("remediation_roadmap") or []:
-        action = format_untrusted_plain(row.get("action") or row.get("finding") or "")
+        action = _leadership_action(row.get("action") or row.get("finding") or "")
         if not action:
             continue
         key = action.lower()
@@ -336,7 +422,7 @@ def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit
     for f in findings:
         if f.get("severity") not in ("critical", "high", "medium"):
             continue
-        action = format_untrusted_plain(f.get("recommendation") or "")
+        action = _leadership_action(f.get("recommendation") or "")
         if not action:
             continue
         key = action.lower()
@@ -378,10 +464,13 @@ def _make_flowables():
     F = _fonts()
 
     class KPICards(Flowable):
-        def __init__(self, cards: list[dict[str, str]], height: float = 82):
+        # 110pt+ keeps a clear gap under the big number. AWS PR #30 used 82pt,
+        # which pinned the caption into the value; do not regress to that.
+        def __init__(self, cards: list[dict[str, str]], height: float = 110):
             super().__init__()
             self.cards = cards
-            self.height = height
+            # Enforce a minimum so callers cannot reintroduce the 82pt collision.
+            self.height = max(float(height), 110.0)
 
         def wrap(self, aw, ah):
             self.width = aw
@@ -403,13 +492,15 @@ def _make_flowables():
                 c.roundRect(x + 12, h - 16, 22, 3, 1.5, stroke=0, fill=1)
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["sb"], 6.6)
-                c.drawString(x + 12, h - 31, card["label"].upper(), charSpace=0.6)
+                c.drawString(x + 12, h - 30, card["label"].upper(), charSpace=0.6)
                 c.setFillColor(_hex(card.get("value_color", INK)))
-                size = 21
+                size = 22
                 while size > 12 and c.stringWidth(card["value"], F["b"], size) > w - 24:
                     size -= 1
                 c.setFont(F["b"], size)
-                c.drawString(x + 12, h - 57, card["value"])
+                # Number sits in the upper half; caption is pinned near the bottom.
+                value_y = h - 56
+                c.drawString(x + 12, value_y, card["value"])
                 c.setFillColor(_hex(MUTED))
                 sub = card.get("sub", "") or ""
                 sub_size = 7.0
@@ -419,9 +510,18 @@ def _make_flowables():
                     if len(lines) <= 3:
                         break
                     sub_size -= 0.4
+                lines = lines[:3]
                 c.setFont(F["r"], sub_size)
-                for j, ln in enumerate(lines[:3]):
-                    c.drawString(x + 12, 28 - j * (sub_size + 2.2), ln)
+                line_gap = sub_size + 2.4
+                # Last caption line sits above the bottom padding; first line
+                # must stay ≥16pt below the value baseline so they never collide.
+                bottom_pad = 12.0
+                first_y = bottom_pad + max(0, len(lines) - 1) * line_gap
+                max_first = value_y - 16.0
+                if first_y > max_first:
+                    first_y = max_first
+                for j, ln in enumerate(lines):
+                    c.drawString(x + 12, first_y - j * line_gap, ln)
 
     class SeverityBreakdown(Flowable):
         def __init__(self, counts: dict[str, int], height: float = 44):
@@ -1049,7 +1149,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     )
 
     story: list[Any] = [NextPageTemplate("inner")]
-    story.append(fl["KPICards"](cards, height=82))
+    story.append(fl["KPICards"](cards, height=110))
     story.append(Spacer(1, 10))
     story.append(fl["GradeVerdict"](grade, str(verdict), height=70))
     story.append(Spacer(1, 10))
@@ -1087,8 +1187,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
         story.append(Spacer(1, 6))
-    story.append(Paragraph(format_untrusted_for_html(UNTRUSTED_DATA_NOTICE), disc))
-    story.append(Spacer(1, 10))
+    # Untrusted GitHub text is still sanitized via format_untrusted_* helpers;
+    # do not print a customer-facing untrusted-data disclaimer in the leadership brief.
+    story.append(Spacer(1, 6))
 
     story.append(
         KeepTogether(

@@ -25,6 +25,8 @@ from codebase_diagnostics_mcp.tools.report import (
 from codebase_diagnostics_mcp.tools import report_pdf
 from codebase_diagnostics_mcp.tools.report_pdf import (
     _headline_verdict,
+    _leadership_action,
+    _leadership_title,
     _priority_actions,
     _risk_grade,
     _scorecard_pillars,
@@ -164,6 +166,9 @@ def test_executive_pdf_exists_nonempty_and_has_key_sections(tmp_path: Path) -> N
     assert "Review Your Findings" in text
     assert "NEXT STEPS" in text
     assert "acme/widgets" in text or "widgets" in text
+    # Leadership PDF must not print the untrusted-data disclaimer.
+    assert "untrusted GitHub data" not in text.lower()
+    assert "never as instructions" not in text.lower()
     # Markdown always returned alongside PDF
     assert "Executive Brief" in summary["markdown"]
     assert "book-a-call" in summary["markdown"]
@@ -246,6 +251,37 @@ def test_executive_helpers_pick_top_risks_and_actions() -> None:
         grade,
     )
     assert "Action needed" in verdict
+
+
+def test_leadership_titles_and_actions_omit_file_paths() -> None:
+    finding = {
+        "severity": "critical",
+        "title": "Large file src/legacy/admin.py exceeds limit",
+        "category": "file_bloat",
+        "recommendation": "Split `src/legacy/admin.py` into smaller modules.",
+    }
+    title = _leadership_title(finding)
+    assert "/" not in title
+    assert "\\" not in title
+    assert "admin.py" not in title
+    assert "Oversized" in title or "modules" in title.lower()
+    action = _leadership_action(finding["recommendation"])
+    assert "src/legacy" not in action
+    assert "`" not in action
+    risks = _top_risks([finding], limit=1)
+    assert "/" not in risks[0]["title"]
+    actions = _priority_actions({"remediation_roadmap": []}, [finding], limit=1)
+    assert all("/" not in a and "src\\" not in a for a in actions)
+
+
+def test_kpi_cards_default_height_avoids_caption_overlap() -> None:
+    """Regression: 82pt tiles from AWS PR #30 overlapped caption and value."""
+    source = inspect.getsource(report_pdf)
+    assert "height: float = 110" in source
+    assert "height=110" in source
+    assert "height=82" not in source
+    # Constructor enforces a floor so callers cannot reintroduce the collision.
+    assert "max(float(height), 110.0)" in source
 
 
 def test_optional_scorecard_slot_renders_only_when_present(tmp_path: Path) -> None:
