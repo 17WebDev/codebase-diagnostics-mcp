@@ -124,9 +124,17 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
             "cloud_infra",
             "findings_total",
             "findings_count",
+            "overall_score",
+            "overall_grade",
         }
         or str(k).endswith("_score")
     ]
+    scorecard = summary.get("codeops_scorecard")
+    if isinstance(scorecard, dict) and scorecard.get("overall_grade") is not None:
+        interesting.insert(
+            0,
+            ("codeops_overall", f"{scorecard.get('overall_score')}/{scorecard.get('overall_grade')}"),
+        )
     if interesting:
         lines.append("### Key signals")
         lines.append("")
@@ -152,9 +160,10 @@ def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
         return raw
     data = raw if isinstance(raw, dict) else {"value": raw}
     findings = _cap_findings(data.get("findings"))
+    summary_obj = data.get("summary") if isinstance(data.get("summary"), dict) else data
     structured = {
         "kind": kind,
-        "summary": data.get("summary") if isinstance(data.get("summary"), dict) else data,
+        "summary": summary_obj,
         "findings": findings,
         "findings_count": data.get("findings_count", len(findings)),
         "errors": data.get("errors") or [],
@@ -162,6 +171,19 @@ def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
     }
     if "modules" in data:
         structured["modules"] = data.get("modules")
+    # Promote report fields the MCP Apps dashboard reads at the top level.
+    if kind == "report" and isinstance(summary_obj, dict):
+        if summary_obj.get("severity_counts") is not None:
+            structured["severity_counts"] = summary_obj.get("severity_counts")
+        scorecard = summary_obj.get("codeops_scorecard")
+        if scorecard is None and isinstance(summary_obj.get("report"), dict):
+            scorecard = summary_obj["report"].get("codeops_scorecard")
+        if scorecard is not None:
+            structured["codeops_scorecard"] = scorecard
+        nested_findings = summary_obj.get("findings")
+        if not findings and isinstance(nested_findings, list):
+            structured["findings"] = _cap_findings(nested_findings)
+            structured["findings_count"] = len(nested_findings)
     text = _markdown_for(kind, data, findings)
     try:
         return CallToolResult(

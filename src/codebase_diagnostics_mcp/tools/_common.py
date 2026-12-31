@@ -239,6 +239,12 @@ _PASS_THROUGH_KEYS = frozenset(
         "manifests_truncated",
         "test_directories_total",
         "test_directories_truncated",
+        "codeops_scorecard",
+        "complexity_method",
+        "has_readme",
+        "has_docs_dir",
+        "has_security_md",
+        "has_dependabot",
     }
 )
 

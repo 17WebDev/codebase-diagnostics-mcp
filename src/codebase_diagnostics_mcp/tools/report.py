@@ -10,6 +10,7 @@ from typing import Any
 from .. import state
 from ..models import SEVERITY_ORDER, Finding
 from ..github_client import is_valid_owner_name, is_valid_repo_name
+from ..scoring import compute_codeops_scorecard
 from ..untrusted import (
     UNTRUSTED_DATA_INSTRUCTION,
     escape_for_code_span,
@@ -66,7 +67,18 @@ def _repository_label(inv: dict[str, Any]) -> str:
     return ""
 
 
-def build_report() -> dict[str, Any]:
+def _extras_from_modules() -> dict[str, Any]:
+    """Pull path-flag extras for scoring from module summaries when present."""
+    extras: dict[str, Any] = {}
+    diligence = state.RESULTS.get("run_tech_due_diligence")
+    if diligence and isinstance(diligence.summary, dict):
+        for key in ("has_readme", "has_docs_dir", "has_security_md", "has_dependabot"):
+            if key in diligence.summary:
+                extras[key] = diligence.summary[key]
+    return extras
+
+
+def build_report(*, collect_git: bool = True, local_git_path: str | None = None) -> dict[str, Any]:
     findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
     modules = {}
     for name, result in state.RESULTS.items():
@@ -76,6 +88,12 @@ def build_report() -> dict[str, Any]:
             "errors": result.errors,
         }
     inv = dict(state.INVENTORY)
+    scorecard = compute_codeops_scorecard(
+        state.RESULTS,
+        extras=_extras_from_modules(),
+        collect_git=collect_git,
+        local_git_path=local_git_path,
+    )
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "generator": GENERATOR,
@@ -84,6 +102,7 @@ def build_report() -> dict[str, Any]:
         "inventory": inv,
         "tools_run": list(state.RESULTS.keys()),
         "modules": modules,
+        "codeops_scorecard": scorecard.to_dict(),
         "severity_counts": _severity_counts(findings),
         "findings": [f.model_dump(mode="json") for f in findings],
         "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(8)],
@@ -93,6 +112,88 @@ def build_report() -> dict[str, Any]:
             "url": BOOK_URL,
         },
     }
+
+
+def _scorecard_markdown(scorecard: dict[str, Any] | None) -> list[str]:
+    if not scorecard:
+        return []
+    lines = [
+        "## CodeOps Scorecard",
+        "",
+    ]
+    overall = scorecard.get("overall_score")
+    grade = scorecard.get("overall_grade")
+    if overall is None or grade is None:
+        lines.append("_Overall grade not assessed — insufficient pillar data._")
+    else:
+        assessed = scorecard.get("assessed_pillar_count")
+        total = scorecard.get("total_pillar_count")
+        lines.append(f"**Overall: {overall}/100 ({grade})** — {assessed}/{total} pillars assessed.")
+    lines.extend(
+        [
+            "",
+            "| Pillar | Score | Grade | Why |",
+            "|---|---:|:---:|---|",
+        ]
+    )
+    for pillar in scorecard.get("pillars") or []:
+        if pillar.get("assessed") and pillar.get("score") is not None:
+            score_cell = str(pillar.get("score"))
+            grade_cell = pillar.get("grade") or "—"
+        else:
+            score_cell = "n/a"
+            grade_cell = "—"
+        why = escape_for_markdown(pillar.get("why") or pillar.get("reason") or "")
+        lines.append(
+            f"| {escape_for_markdown(pillar.get('name'))} | {score_cell} | {grade_cell} | {why} |"
+        )
+    notes = scorecard.get("notes") or []
+    if notes:
+        lines.append("")
+        for note in notes[:6]:
+            lines.append(f"- _{escape_for_markdown(note)}_")
+    lines.append("")
+    return lines
+
+
+def _scorecard_html(scorecard: dict[str, Any] | None, esc) -> str:
+    if not scorecard:
+        return ""
+    overall = scorecard.get("overall_score")
+    grade = scorecard.get("overall_grade")
+    if overall is None or grade is None:
+        headline = "<p><em>Overall grade not assessed — insufficient pillar data.</em></p>"
+    else:
+        headline = (
+            f"<p class='overall'><strong>Overall: {esc(overall)}/100 "
+            f"(<span class='grade'>{esc(grade)}</span>)</strong> — "
+            f"{esc(scorecard.get('assessed_pillar_count'))}/"
+            f"{esc(scorecard.get('total_pillar_count'))} pillars assessed.</p>"
+        )
+    rows = []
+    for pillar in scorecard.get("pillars") or []:
+        if pillar.get("assessed") and pillar.get("score") is not None:
+            score_cell = esc(pillar.get("score"))
+            grade_cell = esc(pillar.get("grade") or "—")
+        else:
+            score_cell = "n/a"
+            grade_cell = "—"
+        rows.append(
+            "<tr>"
+            f"<td>{esc(pillar.get('name'))}</td>"
+            f"<td>{score_cell}</td>"
+            f"<td><span class='grade'>{grade_cell}</span></td>"
+            f"<td>{esc(pillar.get('why') or pillar.get('reason') or '')}</td>"
+            "</tr>"
+        )
+    return (
+        "<section class='scorecard' id='codeops-scorecard'>"
+        "<h2>CodeOps Scorecard</h2>"
+        f"{headline}"
+        "<table><thead><tr><th>Pillar</th><th>Score</th><th>Grade</th><th>Why</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+        "</section>"
+    )
 
 
 def to_markdown(rep: dict[str, Any]) -> str:
@@ -109,9 +210,14 @@ def to_markdown(rep: dict[str, Any]) -> str:
         f"Repository: {escape_for_markdown(repo)}  ",
         f"Ref: {escape_for_markdown(ref)}",
         "",
+    ]
+    lines.extend(_scorecard_markdown(rep.get("codeops_scorecard")))
+    lines.extend(
+        [
         "## Severity Overview",
         "",
-    ]
+        ]
+    )
     counts = rep.get("severity_counts") or {}
     for sev in ("critical", "high", "medium", "low", "info"):
         lines.append(f"- **{sev}**: {counts.get(sev, 0)}")
@@ -188,6 +294,7 @@ def to_html(rep: dict[str, Any]) -> str:
         for s in ("critical", "high", "medium", "low", "info")
     )
     cta = rep.get("cta") or {}
+    scorecard_html = _scorecard_html(rep.get("codeops_scorecard"), esc)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>Codebase Diagnostics Executive Report</title>
@@ -202,6 +309,9 @@ main{{max-width:960px;margin:0 auto;padding:1.5rem}}
 table{{width:100%;border-collapse:collapse;background:#fff}}
 th,td{{border-bottom:1px solid #e7e5e4;padding:.55rem;text-align:left;vertical-align:top;font-size:.92rem}}
 a.cta{{display:inline-block;margin-top:1.5rem;background:#166534;color:#fff;padding:.8rem 1.2rem;text-decoration:none}}
+.scorecard{{background:#fff;border:1px solid #e7e5e4;padding:1rem 1.25rem;margin:0 0 1.5rem}}
+.scorecard .overall{{margin:.25rem 0 1rem}}
+.grade{{font-weight:700;letter-spacing:.02em}}
 </style></head><body>
 <header>
   <p>OneSeven Tech</p>
@@ -211,6 +321,7 @@ a.cta{{display:inline-block;margin-top:1.5rem;background:#166534;color:#fff;padd
   <p>{esc(rep.get('generated_at'))}</p>
 </header>
 <main>
+  {scorecard_html}
   <h2>Severity Overview</h2>
   <div class="sev-grid">{sev_html}</div>
   <h2>Module Summaries</h2>
@@ -236,6 +347,8 @@ def generate_executive_report(
 
             run_full_codebase_audit(owner=owner, repo=repo, ref=ref, token=token)
 
+        # Local git churn is optional and read-only; disable network-free collection
+        # only when callers pass through build_report(collect_git=...). Default on.
         rep = build_report()
         fmt = (format or "markdown").strip().lower()
         markdown = to_markdown(rep)
@@ -246,6 +359,7 @@ def generate_executive_report(
             "repository": rep.get("repository"),
             "ref": rep.get("ref"),
             "severity_counts": rep.get("severity_counts"),
+            "codeops_scorecard": rep.get("codeops_scorecard"),
             "tools_run": rep.get("tools_run"),
             "findings_count": len(rep.get("findings") or []),
             "report": rep,
