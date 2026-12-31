@@ -239,6 +239,23 @@ _PASS_THROUGH_KEYS = frozenset(
         "manifests_truncated",
         "test_directories_total",
         "test_directories_truncated",
+        # Executive PDF brief delivery fields
+        "pdf",
+        "pdf_error",
+        "files",
+        "output_dir",
+        "output_error",
+        "delivery",
+        "overall_grade",
+        "overall_label",
+        "overall_color",
+        "overall_blurb",
+        "verdict",
+        "top_risks",
+        "priority_actions",
+        "scorecard",
+        "pillars",
+        "book_a_fix_url",
     }
 )
 
