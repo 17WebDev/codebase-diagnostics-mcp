@@ -70,7 +70,7 @@ Hardening includes CSRF, honeypot, rate limits, 8 KB body caps, security headers
 Do **not** change production settings from CI. At release, set on the Render (or host) service:
 
 1. `ONESEVEN_LEAD_WEBHOOK_URL=https://ost-crm.onrender.com/api/public/leads` (must be set explicitly)
-2. Confirm `MCP_KEY_SECRET` remains set (signing; never sent in lead payloads or logs)
+2. Confirm `MCP_KEY_SECRET` remains set (signs access tokens and DCR `client_id`s so they survive Render restarts; never sent in lead payloads or logs). Optional `OAUTH_STATIC_CLIENTS` can restore known pre-signed client IDs — do not rotate `MCP_KEY_SECRET` after connectors register.
 3. Leave Instantly off unless marketing explicitly opts in (`INSTANTLY_ENROLLMENT_ENABLED` unset/false). If enabling: also set `INSTANTLY_API_KEY` + `INSTANTLY_CAMPAIGN_ID`
 4. Redeploy / restart the service after setting the env var
 5. Smoke-test one signup (including a personal email) and confirm a lead appears in ost-crm under lead magnets / marketing signups
@@ -98,4 +98,4 @@ curl -s localhost:8000/health
 
 ## License
 
-Proprietary — OneSeven Tech. Not published to PyPI from this PR.
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 OneSeven Tech / 17 Web Dev, LLC.
