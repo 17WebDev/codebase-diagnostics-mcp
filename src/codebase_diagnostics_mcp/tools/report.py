@@ -20,7 +20,7 @@ from ..untrusted import (
 from ._common import finish_result, safe_tool_error
 
 TOOL = "generate_executive_report"
-BOOK_URL = "https://www.oneseventech.com/call"
+BOOK_URL = "https://www.oneseventech.com/book-a-call"
 GENERATOR = "OneSeven Tech Codebase Diagnostics MCP"
 INVALID_REPO_PLACEHOLDER = "(invalid-repository)"
 

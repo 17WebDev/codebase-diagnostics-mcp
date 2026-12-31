@@ -16,7 +16,7 @@ from .untrusted import (
 
 _MAX_FINDINGS = 50
 
-REVIEW_FINDINGS_URL = "https://www.oneseventech.com/call"
+REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
 REVIEW_FINDINGS_TEXT = "Review Your Findings"
 
 RESULT_META = {

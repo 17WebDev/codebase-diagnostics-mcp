@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from codebase_diagnostics_mcp import state
+from codebase_diagnostics_mcp.present import REVIEW_FINDINGS_URL, present_tool_result
 from codebase_diagnostics_mcp.tools.full_audit import INVALID_REPO_PLACEHOLDER, run_full_codebase_audit
-from codebase_diagnostics_mcp.tools.report import build_report, generate_executive_report, to_html, to_markdown
+from codebase_diagnostics_mcp.tools.report import BOOK_URL, build_report, generate_executive_report, to_html, to_markdown
+
+CTA_BOOK_URL = "https://www.oneseventech.com/book-a-call"
 
 
 def test_run_full_codebase_audit(mock_github):
@@ -58,9 +61,30 @@ def test_build_report_helpers(mock_github):
     assert rep["generator"].startswith("OneSeven Tech")
     # Repository identity is external GitHub text — marked untrusted but still readable.
     assert "acme/widgets" in str(rep["repository"])
+    assert BOOK_URL == CTA_BOOK_URL
+    assert REVIEW_FINDINGS_URL == CTA_BOOK_URL
+    assert rep["cta"]["url"] == CTA_BOOK_URL
     md = to_markdown(rep)
     html = to_html(rep)
     assert "Severity Overview" in md
     assert "Executive Report" in html
     assert "Review Your Findings" in md
+    assert CTA_BOOK_URL in md
+    assert CTA_BOOK_URL in html
+    assert "oneseventech.com/call" not in md
+    assert "oneseventech.com/call" not in html
     assert "[untrusted]" in md
+
+
+def test_present_tool_result_cta_uses_book_a_call(mock_github):
+    result = run_full_codebase_audit("acme", "widgets")
+    presented = present_tool_result("full_audit", result)
+    if hasattr(presented, "structuredContent"):
+        structured = presented.structuredContent
+        text = presented.content[0].text if presented.content else ""
+    else:
+        structured = presented["structuredContent"]
+        text = presented["content"][0]["text"]
+    assert structured["cta"]["url"] == CTA_BOOK_URL
+    assert CTA_BOOK_URL in text
+    assert "oneseventech.com/call" not in text
