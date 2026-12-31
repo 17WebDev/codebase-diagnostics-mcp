@@ -638,15 +638,23 @@ def _make_flowables():
             )
             for j, ln in enumerate(_wrap(text, F["r"], 8.8, w - 220)[:3]):
                 c.drawString(22, h - 70 - j * 11.5, ln)
-            label = "Review Your Findings   →"
-            c.setFont(F["sb"], 9.5)
-            bw = c.stringWidth(label, F["sb"], 9.5) + 32
+            # Approved site CTA copy — keep linked to oneseventech.com/book-a-call.
+            label = "Book a call to fix the findings  →"
+            btn_size = 9.0
+            c.setFont(F["sb"], btn_size)
+            bw = c.stringWidth(label, F["sb"], btn_size) + 28
+            # Keep the button from colliding with the body copy column.
+            max_bw = max(120.0, w * 0.48)
+            while bw > max_bw and btn_size > 7.0:
+                btn_size -= 0.4
+                c.setFont(F["sb"], btn_size)
+                bw = c.stringWidth(label, F["sb"], btn_size) + 28
             bh = 30
             bx, by = w - 22 - bw, 30
             c.setFillColor(_hex(ACCENT))
             c.roundRect(bx, by, bw, bh, 15, stroke=0, fill=1)
             c.setFillColor(_hex(WHITE))
-            c.drawString(bx + 16, by + 10.5, label)
+            c.drawString(bx + 14, by + 10.5, label)
             c.linkURL(self.link, (bx, by, bx + bw, by + bh), relative=1, thickness=0)
             short = "oneseventech.com/book-a-call"
             c.setFillColor(_hex(ACCENT_SOFT))
@@ -999,6 +1007,35 @@ def _draw_inner_header(c, rep: dict[str, Any]):
     c.restoreState()
 
 
+def _leadership_module_signal(key: str, value: Any) -> str:
+    """Plain-English module signal for leadership (never raw snake_case keys)."""
+    score_labels = {
+        "health_score": "Health score",
+        "debt_score": "Debt score",
+        "qa_maturity_score": "QA maturity",
+        "plugin_readiness_score": "Plugin readiness",
+    }
+    if key in score_labels:
+        try:
+            num = int(round(float(value)))
+        except (TypeError, ValueError):
+            num = value
+        return f"{score_labels[key]} {num}/100"
+    if key.endswith("_score"):
+        label = key[: -len("_score")].replace("_", " ").strip().capitalize()
+        try:
+            num = int(round(float(value)))
+        except (TypeError, ValueError):
+            return f"{label} {value}"
+        return f"{label} {num}/100"
+    if key == "primary_language":
+        return f"Primary language {format_untrusted_plain(str(value))}"
+    if key == "decision":
+        return f"Decision: {format_untrusted_plain(str(value))}"
+    nice = key.replace("_", " ").strip().capitalize()
+    return f"{nice} {format_untrusted_plain(str(value))}"
+
+
 def _module_rows(rep: dict[str, Any]) -> list[dict[str, str]]:
     from .report import MODULE_LABELS
 
@@ -1019,14 +1056,19 @@ def _module_rows(rep: dict[str, Any]) -> list[dict[str, str]]:
             "primary_language",
         ):
             if sk in summary and summary[sk] is not None:
-                signal = f"{sk.replace('_', ' ')}={summary[sk]}"
+                signal = _leadership_module_signal(sk, summary[sk])
                 break
         if signal is None:
             for sk, sv in summary.items():
-                if str(sk).endswith("_score"):
-                    signal = f"{sk}={sv}"
+                if str(sk).endswith("_score") and sv is not None:
+                    signal = _leadership_module_signal(str(sk), sv)
                     break
-        detail = f"{mod.get('findings_count', 0)} findings"
+        try:
+            n = int(mod.get("findings_count", 0) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        finding_word = "finding" if n == 1 else "findings"
+        detail = f"{n} {finding_word}"
         if signal:
             detail = f"{detail}  ·  {signal}"
         rows.append({"label": label, "detail": detail})

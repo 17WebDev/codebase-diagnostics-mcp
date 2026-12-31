@@ -27,8 +27,10 @@ from codebase_diagnostics_mcp.tools.report_pdf import (
     CONTENT_W,
     _headline_verdict,
     _leadership_action,
+    _leadership_module_signal,
     _leadership_title,
     _make_flowables,
+    _module_rows,
     _priority_actions,
     _risk_grade,
     _scorecard_pillars,
@@ -165,8 +167,11 @@ def test_executive_pdf_exists_nonempty_and_has_key_sections(tmp_path: Path) -> N
     assert "Top risks for leadership" in text or "Priority actions" in text
     assert "Priority actions" in text
     assert "oneseventech.com/book-a-call" in text
-    assert "Review Your Findings" in text
+    assert "Book a call to fix the findings" in text
+    assert "Review Your Findings" not in text
     assert "NEXT STEPS" in text
+    assert "Health score" in text and "/100" in text
+    assert "1 findings" not in text
     assert "acme/widgets" in text or "widgets" in text
     # Leadership PDF must not print the untrusted-data disclaimer.
     assert "untrusted GitHub data" not in text.lower()
@@ -321,6 +326,34 @@ def _report_with_five_actions() -> dict:
         )
     ]
     return rep
+
+
+def test_module_rows_use_leadership_score_copy_and_pluralization() -> None:
+    assert _leadership_module_signal("health_score", 42) == "Health score 42/100"
+    assert _leadership_module_signal("qa_maturity_score", 35) == "QA maturity 35/100"
+    assert _leadership_module_signal("debt_score", 58) == "Debt score 58/100"
+    rep = {
+        "modules": {
+            "audit_codebase_health": {
+                "summary": {"health_score": 42, "ok": True},
+                "findings_count": 2,
+            },
+            "assess_qa_testing_maturity": {
+                "summary": {"qa_maturity_score": 35, "ok": True},
+                "findings_count": 1,
+            },
+            "measure_dora_velocity": {
+                "summary": {"ok": True},
+                "findings_count": 1,
+            },
+        }
+    }
+    rows = {r["label"]: r["detail"] for r in _module_rows(rep)}
+    assert any("Health score 42/100" in d for d in rows.values())
+    assert any("QA maturity 35/100" in d for d in rows.values())
+    assert any(d.startswith("1 finding") for d in rows.values())
+    assert all("1 findings" not in d for d in rows.values())
+    assert all("=" not in d for d in rows.values())
 
 
 def test_priority_actions_wrap_height_covers_draw_for_five_items() -> None:
