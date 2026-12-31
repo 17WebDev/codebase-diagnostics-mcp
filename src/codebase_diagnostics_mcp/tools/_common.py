@@ -16,6 +16,7 @@ from ..github_client import (
     validate_ref,
 )
 from ..models import Finding, Severity, ToolResult
+from ..remediation import build_remediation
 from ..untrusted import (
     sanitize_untrusted,
     sanitize_untrusted_list,
@@ -361,8 +362,26 @@ def finding(
     detail: str = "",
     resource: str | None = None,
     recommendation: str = "",
+    why_it_matters: str | None = None,
+    fix_steps: list[str] | None = None,
+    fix_commands: list[str] | None = None,
+    docs_url: str | None = None,
+    effort: str | None = None,
+    get_help: str | None = None,
 ) -> Finding:
     safe_resource = sanitize_untrusted(resource) if resource is not None else None
+    # Remediation templates are server-owned. Only the path/resource slice is
+    # GitHub-derived, and that value is already sanitized above before embedding.
+    guide = build_remediation(
+        category,
+        resource=safe_resource,
+        why_it_matters=why_it_matters,
+        fix_steps=fix_steps,
+        fix_commands=fix_commands,
+        docs_url=docs_url,
+        effort=effort,
+        get_help=get_help,
+    )
     return Finding(
         id=sanitize_untrusted(fid, max_len=256),
         tool=tool,
@@ -373,6 +392,12 @@ def finding(
         resource=safe_resource,
         path=safe_resource,
         recommendation=recommendation,
+        why_it_matters=guide.why_it_matters,
+        fix_steps=list(guide.fix_steps),
+        fix_commands=list(guide.fix_commands),
+        docs_url=guide.docs_url,
+        effort=guide.effort,
+        get_help=guide.get_help,
     )
 
 

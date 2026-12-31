@@ -18,6 +18,7 @@ from typing import Any
 from .. import state
 from ..github_client import is_valid_owner_name, is_valid_repo_name
 from ..models import SEVERITY_ORDER, Finding
+from ..remediation import BOOK_A_CALL_URL, CTA_TEXT, REMEDIATION_SECTION_CTA
 from ..scoring import compute_codeops_scorecard
 from ..untrusted import (
     UNTRUSTED_DATA_INSTRUCTION,
@@ -31,8 +32,7 @@ from ..untrusted import (
 from ._common import finish_result, safe_tool_error
 
 TOOL = "generate_executive_report"
-BOOK_URL = "https://www.oneseventech.com/book-a-call"
-CTA_TEXT = "Need help fixing these gaps? Review Your Findings with OneSeven Tech"
+BOOK_URL = BOOK_A_CALL_URL
 GENERATOR = "OneSeven Tech Codebase Diagnostics MCP"
 INVALID_REPO_PLACEHOLDER = "(invalid-repository)"
 
@@ -120,16 +120,21 @@ def book_a_call_link() -> str:
 
 
 def _remediation_roadmap(findings: list[Finding], limit: int = 8) -> list[dict[str, Any]]:
+    """Leadership-facing roadmap for the PDF brief (no fix commands).
+
+    Detailed why/steps/commands live on each finding for Markdown/JSON/dashboard.
+    """
     roadmap = []
     for n, f in enumerate([f for f in findings if f.severity.value != "info"][:limit], start=1):
-        roadmap.append(
-            {
-                "priority": n,
-                "severity": f.severity.value,
-                "action": f.recommendation or f.title,
-                "finding": f.title,
-            }
-        )
+        entry: dict[str, Any] = {
+            "priority": n,
+            "severity": f.severity.value,
+            "action": f.recommendation or f.title,
+            "finding": f.title,
+        }
+        if f.get_help:
+            entry["get_help"] = f.get_help
+        roadmap.append(entry)
     return roadmap
 
 
@@ -366,7 +371,6 @@ def to_markdown(rep: dict[str, Any]) -> str:
         if score_bits:
             lines.append("Signals: " + ", ".join(score_bits[:8]))
         lines.append("")
-
     lines.extend(["## Top risks for leadership", ""])
     risks = rep.get("top_risks") or []
     if risks:
@@ -399,13 +403,46 @@ def to_markdown(rep: dict[str, Any]) -> str:
                 f"{escape_for_markdown(format_untrusted_plain(r.get('action')))}"
             )
 
+    lines.extend(["", "## Findings & how to fix", ""])
+    lines.append("_This tool is read-only. Commands listed are for you to run locally._")
+    lines.append("")
+    for f in (rep.get("findings") or [])[:40]:
+        title = escape_for_markdown(sanitize_untrusted(f.get("title")))
+        lines.append(f"- **[{f.get('severity')}]** {title} (`{f.get('category')}`)")
+        if f.get("resource"):
+            lines.append(f"  - Path: `{escape_for_code_span(sanitize_untrusted(f.get('resource')))}`")
+        if f.get("why_it_matters"):
+            lines.append(f"  - Why it matters: {escape_for_markdown(f.get('why_it_matters'))}")
+        if f.get("effort"):
+            lines.append(f"  - Effort: {escape_for_markdown(f.get('effort'))}")
+        if f.get("recommendation"):
+            lines.append(f"  - Next: {escape_for_markdown(f.get('recommendation'))}")
+        steps = f.get("fix_steps") or []
+        if steps:
+            lines.append("  - Steps to fix:")
+            for step in steps:
+                lines.append(f"    1. {escape_for_markdown(step)}")
+        commands = f.get("fix_commands") or []
+        if commands:
+            lines.append("  - Commands to run yourself:")
+            for cmd in commands:
+                lines.append(f"    - `{escape_for_code_span(cmd)}`")
+        if f.get("docs_url"):
+            lines.append(f"  - Reference: {escape_for_markdown(f.get('docs_url'))}")
+        if f.get("get_help"):
+            lines.append(f"  - Get help: {escape_for_markdown(f.get('get_help'))}")
+
     cta = rep.get("cta") or {}
     lines.extend(
         [
             "",
+            "## Remediation",
+            "",
+            REMEDIATION_SECTION_CTA,
+            "",
             "## Next Step",
             "",
-            f"[{cta.get('text') or 'Review Your Findings'}]({cta.get('url') or BOOK_URL})",
+            f"[{cta.get('text') or CTA_TEXT}]({cta.get('url') or BOOK_URL})",
             "",
             f"Book a call: {BOOK_URL}",
             "",
@@ -421,10 +458,35 @@ def to_html(rep: dict[str, Any]) -> str:
     counts = rep.get("severity_counts") or {}
     rows = []
     for f in (rep.get("findings") or [])[:60]:
+        steps = f.get("fix_steps") or []
+        commands = f.get("fix_commands") or []
+        steps_html = "".join(f"<li>{esc(s)}</li>" for s in steps[:8])
+        cmds_html = "".join(f"<li><code>{esc(c)}</code></li>" for c in commands[:6])
+        remediation = (
+            f"<div class='rem'><p><strong>Why it matters:</strong> {esc(f.get('why_it_matters') or '')}</p>"
+            f"<p><strong>Effort:</strong> {esc(f.get('effort') or '')}</p>"
+            + (f"<p><strong>Steps to fix:</strong></p><ol>{steps_html}</ol>" if steps_html else "")
+            + (
+                f"<p><strong>Commands to run yourself:</strong></p><ul>{cmds_html}</ul>"
+                if cmds_html
+                else ""
+            )
+            + (
+                f"<p><strong>Reference:</strong> {esc(f.get('docs_url'))}</p>"
+                if f.get("docs_url")
+                else ""
+            )
+            + (
+                f"<p><em>Get help:</em> {esc(f.get('get_help'))}</p>"
+                if f.get("get_help")
+                else ""
+            )
+            + "</div>"
+        )
         rows.append(
             "<tr>"
             f"<td>{esc(f.get('severity'))}</td>"
-            f"<td>{esc(sanitize_untrusted(f.get('title')))}</td>"
+            f"<td>{esc(sanitize_untrusted(f.get('title')))}{remediation}</td>"
             f"<td>{esc(f.get('category'))}</td>"
             f"<td><code>{esc(sanitize_untrusted(f.get('resource') or ''))}</code></td>"
             "</tr>"
@@ -500,6 +562,9 @@ main{{max-width:960px;margin:0 auto;padding:1.5rem}}
 table{{width:100%;border-collapse:collapse;background:#fff}}
 th,td{{border-bottom:1px solid #E5E7EB;padding:.55rem;text-align:left;vertical-align:top;font-size:.92rem}}
 th{{background:#141414;color:#fff}}
+.rem{{margin-top:.55rem;padding:.55rem .7rem;background:#F7F8FA;border:1px solid #E5E7EB;font-size:.86rem;border-radius:8px}}
+.rem ol,.rem ul{{margin:.35rem 0 .35rem 1.1rem;padding:0}}
+.remediation-cta{{margin:1.25rem 0;padding:1rem 1.1rem;background:#F1F2F5;border:1px solid #E5E7EB;border-radius:8px}}
 a.cta{{display:inline-block;margin-top:1.5rem;background:#6C80FC;color:#fff;padding:.8rem 1.2rem;
   text-decoration:none;border-radius:999px}}
 .scorecard{{background:#F7F8FA;border:1px solid #E5E7EB;padding:1rem 1.25rem;margin:0 0 1.5rem;border-radius:8px}}
@@ -519,9 +584,11 @@ a.cta{{display:inline-block;margin-top:1.5rem;background:#6C80FC;color:#fff;padd
   <h2>Module Summaries</h2>
   {''.join(module_blocks)}
   <h2>Findings</h2>
-  <table><thead><tr><th>Severity</th><th>Title</th><th>Category</th><th>Path</th></tr></thead>
+  <p><em>This report is read-only. Commands listed are for you to run locally.</em></p>
+  <table><thead><tr><th>Severity</th><th>Title &amp; remediation</th><th>Category</th><th>Path</th></tr></thead>
   <tbody>{''.join(rows)}</tbody></table>
-  <a class="cta" href="{esc(cta.get('url') or BOOK_URL)}">{esc(cta.get('text') or 'Review Your Findings')}</a>
+  <div class="remediation-cta">{esc(REMEDIATION_SECTION_CTA)}</div>
+  <a class="cta" href="{esc(cta.get('url') or BOOK_URL)}">{esc(cta.get('text') or CTA_TEXT)}</a>
 </main></body></html>"""
 
 

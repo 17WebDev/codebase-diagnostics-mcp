@@ -6,6 +6,7 @@ from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
+from .remediation import BOOK_A_CALL_URL, CTA_TEXT, REMEDIATION_SECTION_CTA
 from .ui import DASHBOARD_URI
 from .untrusted import (
     UNTRUSTED_DATA_INSTRUCTION,
@@ -16,8 +17,8 @@ from .untrusted import (
 
 _MAX_FINDINGS = 50
 
-REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
-REVIEW_FINDINGS_TEXT = "Review Your Findings"
+REVIEW_FINDINGS_URL = BOOK_A_CALL_URL
+REVIEW_FINDINGS_TEXT = CTA_TEXT
 
 RESULT_META = {
     "ui": {"resourceUri": DASHBOARD_URI},
@@ -52,6 +53,8 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
     for f in items[:limit]:
         resource = f.get("resource") or f.get("path")
         title = f.get("title")
+        fix_steps = [str(s) for s in (f.get("fix_steps") or []) if str(s).strip()]
+        fix_commands = [str(s) for s in (f.get("fix_commands") or []) if str(s).strip()]
         compact.append(
             {
                 "severity": f.get("severity"),
@@ -59,6 +62,12 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
                 "category": f.get("category"),
                 "resource": sanitize_untrusted(resource) if resource is not None else None,
                 "recommendation": (f.get("recommendation") or "")[:240] or None,
+                "why_it_matters": (f.get("why_it_matters") or "")[:400] or None,
+                "fix_steps": fix_steps[:12] or None,
+                "fix_commands": fix_commands[:8] or None,
+                "docs_url": f.get("docs_url") or None,
+                "effort": f.get("effort") or None,
+                "get_help": (f.get("get_help") or "")[:320] or None,
             }
         )
     return compact
@@ -67,11 +76,49 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
 def _findings_table(findings: list[dict[str, Any]]) -> list[str]:
     if not findings:
         return ["_No findings._", ""]
-    lines = ["| Severity | Title | Path |", "|---|---|---|"]
+    lines = ["| Severity | Title | Path | Effort |", "|---|---|---|---|"]
     for f in findings[:25]:
         lines.append(
-            f"| {_escape_md(f.get('severity'))} | {_escape_md(f.get('title'))} | `{_escape_code(f.get('resource') or '')}` |"
+            f"| {_escape_md(f.get('severity'))} | {_escape_md(f.get('title'))} | "
+            f"`{_escape_code(f.get('resource') or '')}` | {_escape_md(f.get('effort') or '')} |"
         )
+    lines.append("")
+    return lines
+
+
+def _remediation_details(findings: list[dict[str, Any]]) -> list[str]:
+    if not findings:
+        return []
+    lines = ["### How to fix", ""]
+    lines.append("_This tool is read-only. Commands below are for you to run locally._")
+    lines.append("")
+    for idx, f in enumerate(findings[:15], start=1):
+        title = _escape_md(f.get("title") or "Finding")
+        sev = _escape_md(f.get("severity") or "")
+        lines.append(f"#### {idx}. [{sev}] {title}")
+        lines.append("")
+        if f.get("resource"):
+            lines.append(f"- **Where:** `{_escape_code(f.get('resource'))}`")
+        if f.get("why_it_matters"):
+            lines.append(f"- **Why it matters:** {_escape_md(f.get('why_it_matters'))}")
+        if f.get("effort"):
+            lines.append(f"- **Effort:** {_escape_md(f.get('effort'))}")
+        steps = f.get("fix_steps") or []
+        if steps:
+            lines.append("- **Steps to fix:**")
+            for step in steps:
+                lines.append(f"  1. {_escape_md(step)}")
+        commands = f.get("fix_commands") or []
+        if commands:
+            lines.append("- **Commands to run yourself:**")
+            for cmd in commands:
+                lines.append(f"  - `{_escape_code(cmd)}`")
+        if f.get("docs_url"):
+            lines.append(f"- **Reference:** {_escape_md(f.get('docs_url'))}")
+        if f.get("get_help"):
+            lines.append(f"- **Get help:** {_escape_md(f.get('get_help'))}")
+        lines.append("")
+    lines.append(REMEDIATION_SECTION_CTA)
     lines.append("")
     return lines
 
@@ -151,6 +198,7 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
     lines.append("### Findings")
     lines.append("")
     lines.extend(_findings_table(findings))
+    lines.extend(_remediation_details(findings))
     lines.extend(_cta_block())
     return "\n".join(lines)
 
@@ -168,6 +216,7 @@ def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
         "findings_count": data.get("findings_count", len(findings)),
         "errors": data.get("errors") or [],
         "cta": {"text": REVIEW_FINDINGS_TEXT, "url": REVIEW_FINDINGS_URL},
+        "remediation_cta": REMEDIATION_SECTION_CTA,
     }
     if "modules" in data:
         structured["modules"] = data.get("modules")

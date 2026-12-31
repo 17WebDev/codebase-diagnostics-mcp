@@ -49,7 +49,7 @@ codebase-diagnostics-mcp = "codebase_diagnostics_mcp.server:main"
 
 [project.urls]
 Homepage = "https://oneseventech.com"
-"Review Your Findings" = "https://www.oneseventech.com/book-a-call"
+"Book a call to fix the findings" = "https://www.oneseventech.com/book-a-call"
 Repository = "https://github.com/17WebDev/codebase-diagnostics-mcp"
 Issues = "https://github.com/17WebDev/codebase-diagnostics-mcp/issues"
 
