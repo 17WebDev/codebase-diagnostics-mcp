@@ -649,24 +649,29 @@ def test_forward_oauth_lead_payload_company_domain(
     assert all("email" not in row or row.get("event") != "oauth_lead_forward" for row in logged)
 
 
-def test_forward_oauth_lead_skips_personal_email(
+def test_forward_oauth_lead_forwards_personal_email(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", boom)
+    captured: dict = {}
+
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        captured["body"] = payload
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_post)
     result = oauth.forward_oauth_lead("person@gmail.com", "Acme")
-    assert result["sent"] is False
-    assert result.get("skipped") is True
-    assert result["reason"] == "unverified_or_non_work_email"
+    assert result["sent"] is True
     assert result["email_domain_type"] == "Personal Email"
+    assert captured["body"]["email"] == "person@gmail.com"
+    assert captured["body"]["email_type"] == "personal"
+    assert captured["body"]["product"] == "codebase-diagnostics"
+    assert captured["body"]["lead_category"] == "lead_magnet"
+    assert captured["body"]["lead_source"] == "hosted-oauth"
 
     logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert any(
-        row.get("event") == "oauth_lead_skipped" and row.get("reason") == "unverified_or_non_work_email"
-        for row in logged
-    )
+    assert any(row.get("event") == "oauth_lead_forward" for row in logged)
 
 
 def test_pkce_s256_matches_rfc7636() -> None:
@@ -716,6 +721,7 @@ def test_www_authenticate_header_format() -> None:
 
 
 def test_forward_instantly_lead_payload_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INSTANTLY_ENROLLMENT_ENABLED", "true")
     monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
     captured: dict = {}
@@ -749,9 +755,34 @@ def test_forward_instantly_lead_payload_when_configured(monkeypatch: pytest.Monk
     }
 
 
+def test_forward_instantly_lead_skipped_when_enrollment_disabled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("INSTANTLY_ENROLLMENT_ENABLED", raising=False)
+    monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_123")
+    called = {"post": False}
+
+    def fake_post(*args, **kwargs):  # noqa: ARG001
+        called["post"] = True
+        raise AssertionError("http_post_json must not be called when Instantly enrollment is off")
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.http_post_json", fake_post)
+    result = oauth.forward_instantly_lead("ops@oneseventech.com", "OneSeven Tech")
+
+    assert result == {"sent": False, "skipped": True, "reason": "enrollment_disabled"}
+    assert called["post"] is False
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(
+        row.get("event") == "oauth_instantly_skipped" and row.get("reason") == "enrollment_disabled"
+        for row in logged
+    )
+
+
 def test_forward_instantly_lead_skipped_when_env_unset(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("INSTANTLY_ENROLLMENT_ENABLED", "true")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     called = {"post": False}
@@ -781,6 +812,7 @@ def test_forward_instantly_lead_skipped_when_env_unset(
 def test_forward_instantly_lead_skipped_when_partial_env(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
 ) -> None:
+    monkeypatch.setenv("INSTANTLY_ENROLLMENT_ENABLED", "true")
     monkeypatch.delenv("INSTANTLY_API_KEY", raising=False)
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     for key, value in env.items():
@@ -837,6 +869,7 @@ def test_authorize_succeeds_when_instantly_fails(monkeypatch: pytest.MonkeyPatch
 
 
 def test_authorize_calls_instantly_with_expected_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INSTANTLY_ENROLLMENT_ENABLED", "true")
     monkeypatch.setenv("INSTANTLY_API_KEY", "test-instantly-key")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "camp_abc")
     instantly_calls: list[dict] = []

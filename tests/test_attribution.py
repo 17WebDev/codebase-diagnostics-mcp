@@ -318,20 +318,26 @@ def test_email_for_key_forwards_referer_utms_and_user_agent(
     assert "ua=Mozilla/5.0 (Macintosh) ProductPage/1.0" in body["notes"]
 
 
-def test_email_for_key_personal_email_still_skipped(
+def test_email_for_key_personal_email_forwards_with_attribution(
     keys_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json_async", boom)
+    captured: dict = {}
+
+    async def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        captured["url"] = url
+        captured["body"] = payload
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json_async", fake_post)
     resp = keys_client.post(
         "/api/keys",
         content=json.dumps(
             {
                 "email": "person@gmail.com",
                 "company": "Acme",
-                "page": "/mcp/aws-diagnostics",
+                "page": "/mcp/codebase-diagnostics",
                 "utm_source": "ads",
                 "hp": "",
             }
@@ -343,8 +349,17 @@ def test_email_for_key_personal_email_still_skipped(
             "User-Agent": "Test/1",
         },
     )
-    assert resp.status_code == 400
-    assert resp.json()["error"] == "Please use your work email."
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert resp.json()["lead_forwarded"] is True
+    body = captured["body"]
+    assert body["email"] == "person@gmail.com"
+    assert body["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert body["email_type"] == "personal"
+    assert body["product"] == attr.CRM_PRODUCT
+    assert body["lead_category"] == attr.CRM_LEAD_CATEGORY
+    assert body["idempotency_key"].startswith("crm-")
+    assert body["is_internal_test"] is False
 
 
 def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
@@ -368,7 +383,27 @@ def test_email_key_lead_payload_exact_shape_with_attribution() -> None:
     assert payload["page"] == "/mcp/aws-diagnostics"
     assert payload["notes"].startswith("Attribution:")
     assert "utm_source=google" in payload["notes"]
-    assert set(payload.keys()) == {"email", "company", "source", "page", "notes"}
+    assert payload["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert payload["email_type"] == "work"
+    assert payload["product"] == attr.CRM_PRODUCT
+    assert payload["lead_category"] == attr.CRM_LEAD_CATEGORY
+    assert payload["idempotency_key"].startswith("crm-")
+    assert payload["is_internal_test"] is False
+    assert payload["package_version"]
+    assert {
+        "email",
+        "company",
+        "source",
+        "page",
+        "notes",
+        "lead_source",
+        "email_type",
+        "idempotency_key",
+        "is_internal_test",
+        "product",
+        "lead_category",
+        "package_version",
+    }.issubset(payload.keys())
 
 
 def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,16 +431,19 @@ def test_email_key_forward_lead_posts_exact_payload(monkeypatch: pytest.MonkeyPa
     )
     assert result["sent"] is True
     assert captured["body"] == result["payload"]
-    assert captured["body"] == {
-        "email": "eng@acme.io",
-        "company": "Acme",
-        "source": "Codebase Diagnostics MCP",
-        "page": "/mcp/aws-diagnostics",
-        "notes": (
-            "Attribution: referrer=https://ref.example/path; "
-            "utm_source=partner; ua=UA-Test; page=/mcp/aws-diagnostics"
-        ),
-    }
+    body = captured["body"]
+    assert body["email"] == "eng@acme.io"
+    assert body["company"] == "Acme"
+    assert body["source"] == "Codebase Diagnostics MCP"
+    assert body["page"] == "/mcp/aws-diagnostics"
+    assert body["notes"] == (
+        "Attribution: referrer=https://ref.example/path; "
+        "utm_source=partner; ua=UA-Test; page=/mcp/aws-diagnostics"
+    )
+    assert body["lead_source"] == attr.LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY
+    assert body["email_type"] == "work"
+    assert body["product"] == attr.CRM_PRODUCT
+    assert body["lead_category"] == attr.CRM_LEAD_CATEGORY
 
 
 # --- OAuth 2.1 flow ---------------------------------------------------------
@@ -582,14 +620,18 @@ def test_oauth_lead_log_omits_company_utm_and_state_landing(
     assert landing not in blob
 
 
-def test_oauth_personal_email_still_skips_crm_with_attribution(
+def test_oauth_personal_email_forwards_crm_with_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def boom(*a, **k):  # noqa: ARG001
-        raise AssertionError("CRM must not be called for personal email")
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json_async", boom)
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", boom)
+    captured: dict = {}
+
+    def fake_post(url, payload, timeout=5.0):  # noqa: ARG001
+        captured["body"] = payload
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_post)
 
     calls: list[dict] = []
 
@@ -599,7 +641,7 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
         return out
 
     async def fake_instantly(*a, **k) -> dict:  # noqa: ARG001
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+        return {"sent": False, "skipped": True, "reason": "enrollment_disabled"}
 
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", wrap)
     monkeypatch.setattr(oauth, "forward_instantly_lead_async", fake_instantly)
@@ -629,9 +671,13 @@ def test_oauth_personal_email_still_skips_crm_with_attribution(
     )
     _success_redirect_url(resp)
     assert len(calls) == 1
-    assert calls[0]["sent"] is False
-    assert calls[0]["skipped"] is True
-    assert calls[0]["reason"] == "unverified_or_non_work_email"
+    assert calls[0]["sent"] is True
+    body = calls[0]["payload"]
+    assert body["email"] == "person@gmail.com"
+    assert body["email_type"] == "personal"
+    assert body["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
+    assert body["product"] == attr.CRM_PRODUCT
+    assert body["lead_category"] == attr.CRM_LEAD_CATEGORY
 
 
 def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
@@ -654,9 +700,16 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
     assert payload["tags"] == ["Codebase Diagnostics MCP", "Company Domain"]
     assert payload["page"] == "https://codebase-diagnostics-mcp.onrender.com/oauth/authorize?utm_source=claude"
     assert payload["notes"].startswith("[Company Domain] MCP OAuth 2.1 sign-in (Email + Company).")
+    assert "lead_source=hosted-oauth" in payload["notes"]
     assert "client=Claude Code (client-xyz)" in payload["notes"]
     assert "ua=claude-code/1.2" in payload["notes"]
-    assert set(payload.keys()) == {
+    assert payload["lead_source"] == attr.LEAD_SOURCE_HOSTED_OAUTH
+    assert payload["email_type"] == "work"
+    assert payload["product"] == attr.CRM_PRODUCT
+    assert payload["lead_category"] == attr.CRM_LEAD_CATEGORY
+    assert payload["is_internal_test"] is True
+    assert payload["client_name"] == "Claude Code"
+    assert {
         "email",
         "company",
         "source",
@@ -664,7 +717,15 @@ def test_oauth_lead_payload_exact_shape_with_client_metadata() -> None:
         "tags",
         "notes",
         "page",
-    }
+        "lead_source",
+        "email_type",
+        "idempotency_key",
+        "is_internal_test",
+        "product",
+        "lead_category",
+        "package_version",
+        "client_name",
+    }.issubset(payload.keys())
 
 
 def test_oauth_overlong_attribution_fields_are_capped_in_form() -> None:

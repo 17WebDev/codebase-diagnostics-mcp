@@ -30,8 +30,11 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 from .attribution import (
+    LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
     LeadAttribution,
     attribution_source_page,
+    crm_attribution_fields,
+    merge_crm_attribution,
     merge_notes,
 )
 from .lead_delivery import (
@@ -59,7 +62,23 @@ DEFAULT_LEAD_WEBHOOK_URL = INTENDED_LEAD_WEBHOOK_URL
 LEAD_SOURCE = "Codebase Diagnostics MCP"
 LEAD_FORWARD_TIMEOUT_SECONDS = WEBHOOK_TIMEOUT_SECONDS
 # Fields allowed on the CRM JSON body — never include tokens, secrets, or keys.
-LEAD_PAYLOAD_ALLOWED_KEYS = frozenset({"email", "company", "source", "page", "notes"})
+LEAD_PAYLOAD_ALLOWED_KEYS = frozenset(
+    {
+        "email",
+        "company",
+        "source",
+        "page",
+        "notes",
+        "lead_source",
+        "email_type",
+        "idempotency_key",
+        "is_internal_test",
+        "product",
+        "lead_category",
+        "package_version",
+        "client_name",
+    }
+)
 
 # Reject common personal / free-mail domains for work-email lead capture.
 PERSONAL_EMAIL_DOMAINS = frozenset({
@@ -198,15 +217,17 @@ def is_work_email(email: str) -> bool:
 
 
 def validate_signup(email: str | None, company: str | None) -> str | None:
-    """Return an error message, or None if valid."""
+    """Return an error message, or None if valid.
+
+    Personal emails are accepted (forwarded to CRM; Instantly is never used on
+    this path). Disposable addresses are rejected.
+    """
     email = (email or "").strip()
     company = (company or "").strip()
     if not company:
         return "Company is required."
     if not email or not EMAIL_RE.match(email):
-        return "A valid work email is required."
-    if is_personal_email(email):
-        return "Please use your work email."
+        return "A valid email is required."
     if is_disposable_email(email):
         return "Disposable email addresses are not allowed."
     return None
@@ -263,6 +284,7 @@ def issue_key(
     lead_forwarded = False
     forward_error: str | None = None
     if forward and not qa and should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
+        # CRM accepts personal + work; Instantly is not used on this path.
         fwd = forward_lead(email=email, company=company, page=page)
         lead_forwarded = bool(fwd.get("sent"))
         if not lead_forwarded:
@@ -321,8 +343,11 @@ def email_key_lead_payload(
     Includes email, company name, and source identifying Codebase Diagnostics.
     Never includes MCP keys, OAuth secrets, or other credentials.
     """
+    from . import __version__
+
+    email_n = (email or "").strip().lower()
     payload: dict[str, Any] = {
-        "email": email,
+        "email": email_n,
         "company": company,
         "source": LEAD_SOURCE,
     }
@@ -332,7 +357,17 @@ def email_key_lead_payload(
     notes = merge_notes("", attribution) if attribution else ""
     if notes:
         payload["notes"] = notes
-    return payload
+    client_name = attribution.client_name if attribution else ""
+    return merge_crm_attribution(
+        payload,
+        crm_attribution_fields(
+            email=email_n,
+            lead_source=LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
+            is_personal_fn=is_personal_email,
+            package_version=__version__,
+            client_name=client_name or None,
+        ),
+    )
 
 
 def _log_lead_forward_failure(
@@ -364,7 +399,7 @@ def forward_lead(
     """POST one email-for-key lead to the CRM (sync, short timeout). Failures never raise."""
     event_id = new_event_id()
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+        return {"sent": False, "skipped": True, "reason": "unverified_or_disposable_email"}
     url = resolve_lead_webhook_url()
     if url is None:
         return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
@@ -399,7 +434,7 @@ async def forward_lead_async(
     """CRM forward for /api/keys with a short timeout; never raises into the signup path."""
     event_id = new_event_id()
     if not should_forward_lead_webhook(email, is_work_email_fn=is_work_email):
-        return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email"}
+        return {"sent": False, "skipped": True, "reason": "unverified_or_disposable_email"}
     url = resolve_lead_webhook_url()
     if url is None:
         return {"sent": False, "reason": "Lead webhook not configured.", "event_id": event_id}
