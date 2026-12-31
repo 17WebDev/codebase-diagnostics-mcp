@@ -752,19 +752,27 @@ def _make_flowables():
                     ty -= 10
 
     class PriorityActions(Flowable):
+        """Numbered action list. Height must match draw — under-reporting lets the CTA overlap #5."""
+
+        MAX_ACTIONS = 5
+
         def __init__(self, actions: list[str]):
             super().__init__()
-            self.actions = actions
+            # Hard cap so the brief stays scannable and the CTA always has room below.
+            self.actions = list(actions or [])[: self.MAX_ACTIONS]
 
         def _layout(self, width: float):
             rows = []
             text_w = width - 36
-            h = 0.0
+            # top pad + per-item (marker row + lines + gap) + bottom pad — must match draw()
+            top_pad, marker, line_h, item_gap, bottom_pad = 4.0, 11.0, 12.0, 4.0, 6.0
+            h = top_pad
             for a in self.actions:
-                lines = _wrap(a, F["r"], 9.0, text_w)
+                lines = _wrap(a, F["r"], 9.0, text_w) or [""]
                 rows.append(lines)
-                h += len(lines) * 12 + 10
-            return rows, max(h, 20)
+                h += marker + len(lines) * line_h + item_gap
+            h += bottom_pad
+            return rows, max(h, 24.0)
 
         def wrap(self, aw, ah):
             self.width = aw
@@ -773,14 +781,15 @@ def _make_flowables():
 
         def draw(self):
             c = self.canv
-            y = self.height - 2
+            top_pad, marker, line_h, item_gap = 4.0, 11.0, 12.0, 4.0
+            y = self.height - top_pad
             if not self.rows:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
                 c.drawString(0, y - 12, "No priority actions — re-run diagnostics after connecting a repository.")
                 return
             for idx, lines in enumerate(self.rows, start=1):
-                y -= 11
+                y -= marker
                 c.setFillColor(_hex(ACCENT))
                 c.circle(10, y + 3, 7, stroke=0, fill=1)
                 c.setFillColor(_hex(WHITE))
@@ -790,8 +799,8 @@ def _make_flowables():
                 c.setFont(F["r"], 9.0)
                 for ln in lines:
                     c.drawString(24, y, ln)
-                    y -= 12
-                y -= 4
+                    y -= line_h
+                y -= item_gap
 
     class ModuleSummary(Flowable):
         """Compact module roll-up for leadership (name + findings + key signal)."""
@@ -1030,6 +1039,7 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     from reportlab.pdfgen import canvas as pdfcanvas
     from reportlab.platypus import (
         BaseDocTemplate,
+        CondPageBreak,
         Frame,
         KeepTogether,
         NextPageTemplate,
@@ -1223,6 +1233,8 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
         story.append(Spacer(1, 8))
 
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper codebase review?"
+    # Cap at 5; keep actions together, then flow the CTA below (or onto the next
+    # page) — never KeepTogether actions+CTA, which hid a height-underrun overlap.
     story.append(
         KeepTogether(
             [
@@ -1231,8 +1243,16 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "What to ask the team to do first — sequenced by business risk.",
                 ),
                 Spacer(1, 4),
-                fl["PriorityActions"](actions),
-                Spacer(1, 10),
+                fl["PriorityActions"](actions[:5]),
+            ]
+        )
+    )
+    story.append(Spacer(1, 12))
+    cta_block_h = 124 + 4 + 28  # CTABox default + spacer + disclaimer lines
+    story.append(CondPageBreak(cta_block_h))
+    story.append(
+        KeepTogether(
+            [
                 fl["CTABox"](link, headline),
                 Spacer(1, 4),
                 Paragraph(

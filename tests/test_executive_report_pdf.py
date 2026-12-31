@@ -24,9 +24,11 @@ from codebase_diagnostics_mcp.tools.report import (
 )
 from codebase_diagnostics_mcp.tools import report_pdf
 from codebase_diagnostics_mcp.tools.report_pdf import (
+    CONTENT_W,
     _headline_verdict,
     _leadership_action,
     _leadership_title,
+    _make_flowables,
     _priority_actions,
     _risk_grade,
     _scorecard_pillars,
@@ -295,6 +297,96 @@ def test_executive_pdf_keeps_top_risks_on_page_one(tmp_path: Path) -> None:
     page1 = pages[0].extract_text() or ""
     assert "Top risks for leadership" in page1
     assert "Severity snapshot" in page1
+
+
+FIVE_PRIORITY_ACTIONS = [
+    "Quarantine or rewrite behind a feature flag.",
+    "Split into cohesive packages.",
+    "Add a GitHub Actions workflow that runs unit tests on every PR.",
+    "Add characterization tests around checkout and billing.",
+    "Spread ownership with pairing and documented runbooks.",
+]
+
+
+def _report_with_five_actions() -> dict:
+    """Build a report whose PDF priority list is exactly FIVE_PRIORITY_ACTIONS."""
+    _seed_findings()
+    rep = build_report()
+    # remediation_roadmap is preferred by _priority_actions — pin a sixth row to
+    # prove the hard cap at 5 still drops overflow.
+    rep["remediation_roadmap"] = [
+        {"priority": i + 1, "severity": "high", "action": action, "finding": action}
+        for i, action in enumerate(
+            FIVE_PRIORITY_ACTIONS + ["Sixth action that must not appear in the brief."]
+        )
+    ]
+    return rep
+
+
+def test_priority_actions_wrap_height_covers_draw_for_five_items() -> None:
+    """Regression: under-reported height let the CTA paint over action #5."""
+    fl = _make_flowables()
+    pa = fl["PriorityActions"](FIVE_PRIORITY_ACTIONS + ["overflow"])
+    assert len(pa.actions) == 5
+    _w, h = pa.wrap(CONTENT_W, 1000)
+    top_pad, marker, line_h, item_gap = 4.0, 11.0, 12.0, 4.0
+    y = h - top_pad
+    for lines in pa.rows:
+        y -= marker
+        for _ln in lines:
+            y -= line_h
+        y -= item_gap
+    assert y >= 0, f"PriorityActions draws past its wrap height (y={y}, h={h})"
+
+
+def test_cta_flows_below_fifth_priority_action_without_overlap(tmp_path: Path) -> None:
+    """CTA must sit below the last action (or on the next page) — never cover it."""
+    rep = _report_with_five_actions()
+    actions = _priority_actions(rep, list(rep.get("findings") or []), limit=5)
+    assert actions == FIVE_PRIORITY_ACTIONS
+    fifth = actions[-1]
+    assert "Spread ownership" in fifth
+    out = tmp_path / "cta-below-actions.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
+    pages = PdfReader(str(out)).pages
+    full = "\n".join((p.extract_text() or "") for p in pages)
+    assert "Need help fixing these gaps?" in full
+    assert "Spread ownership with pairing and documented runbooks" in full
+    assert "Sixth action that must not appear" not in full
+    # Geometric check when pymupdf is available (dev images that ship it).
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open(str(out))
+    found_pair = False
+    for page in doc:
+        fifth_rects = page.search_for("Spread ownership")
+        cta_rects = [
+            d.get("rect")
+            for d in page.get_drawings()
+            if (
+                d.get("fill")
+                and d.get("fill")[0] < 0.15
+                and d.get("fill")[1] < 0.15
+                and d.get("fill")[2] < 0.15
+                and d.get("rect")
+                and d.get("rect").width > 200
+                and d.get("rect").height > 60
+            )
+        ]
+        if not fifth_rects:
+            continue
+        assert cta_rects, f"fifth action on page {page.number + 1} but no CTA card"
+        found_pair = True
+        for tb in fifth_rects:
+            for cta in cta_rects:
+                overlap = cta & tb
+                assert overlap.is_empty or overlap.get_area() < 1.0, (
+                    f"CTA overlaps action text on page {page.number + 1}: cta={cta} text={tb}"
+                )
+                assert tb.y1 <= cta.y0 + 1.0, (
+                    f"action text below/inside CTA on page {page.number + 1}: "
+                    f"text.y1={tb.y1} cta.y0={cta.y0}"
+                )
+    assert found_pair, f"expected fifth action text {fifth!r} in the PDF"
 
 
 def test_optional_scorecard_slot_renders_only_when_present(tmp_path: Path) -> None:
