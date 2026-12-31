@@ -63,6 +63,7 @@ packages = ["src/codebase_diagnostics_mcp"]
 include = [
   "/src",
   "/tests",
+  "/docs",
   "/pyproject.toml",
   "/README.md",
   "/LICENSE",
