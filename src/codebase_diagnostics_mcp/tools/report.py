@@ -181,9 +181,9 @@ def _codeops_pdf_scorecard(codeops: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "overall_grade": grade,
         "overall_score": overall,
-        "overall_label": f"CodeOps grade {grade}",
+        "overall_label": f"Engineering grade {grade}",
         "overall_blurb": (
-            f"Eight-pillar CodeOps score {overall}/100 ({grade}) across "
+            f"Eight-pillar engineering score {overall}/100 ({grade}) across "
             f"{codeops.get('assessed_pillar_count')}/{codeops.get('total_pillar_count')} "
             "assessed pillars."
         ),
@@ -349,7 +349,7 @@ def to_markdown(rep: dict[str, Any]) -> str:
             lines.append(f"| {name} | {score_cell} | {g} | {why} |")
     elif isinstance(codeops, dict) and codeops.get("overall_grade") is not None:
         # Fallback detail table if scorecard slot was empty but CodeOps ran.
-        lines.extend(["", "## CodeOps Scorecard", ""])
+        lines.extend(["", "## Engineering scorecard", ""])
         lines.append(
             f"**Overall: {escape_for_markdown(codeops.get('overall_score'))}/100 "
             f"({escape_for_markdown(codeops.get('overall_grade'))})**"

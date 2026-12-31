@@ -594,7 +594,7 @@
     if (overall == null || grade == null) {
       head =
         '<div class="scorecard-head">' +
-          '<div class="scorecard-overall">CodeOps scorecard</div>' +
+          '<div class="scorecard-overall">Engineering scorecard</div>' +
           '<div class="scorecard-meta">Overall not assessed</div>' +
         "</div>";
     } else {
@@ -627,7 +627,7 @@
     }
     table += "</tbody></table>";
     return '<div class="scorecard-wrap" id="codeops-scorecard">' +
-      '<div class="section-label">CodeOps eight-pillar scorecard</div>' +
+      '<div class="section-label">Engineering scorecard</div>' +
       head + table +
       "</div>";
   }
@@ -654,11 +654,11 @@
     var total = crit + high + med + low + Number(sev.info || 0);
     var overallBox = "";
     if (scorecard && scorecard.overall_grade != null) {
-      overallBox = kpiBox("CodeOps grade", esc(scorecard.overall_grade) +
+      overallBox = kpiBox("Engineering grade", esc(scorecard.overall_grade) +
         '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">' +
         esc(scorecard.overall_score) + "/100</span>", { accent: true });
     } else {
-      overallBox = kpiBox("CodeOps grade", "n/a", { accent: true });
+      overallBox = kpiBox("Engineering grade", "n/a", { accent: true });
     }
     var boxes =
       '<div class="kpi-grid">' +

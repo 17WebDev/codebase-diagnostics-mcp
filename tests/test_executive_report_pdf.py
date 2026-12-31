@@ -298,26 +298,61 @@ def test_leadership_titles_and_actions_omit_file_paths() -> None:
 
 
 def test_kpi_cards_default_height_avoids_caption_overlap() -> None:
-    """Regression: 82pt overlapped; 110pt left page-1 blank. Use ~94pt under-value captions."""
+    """Regression: 82pt overlapped. Keep a wrap floor so captions stay inside the tile."""
     source = inspect.getsource(report_pdf)
     assert "height: float = 94" in source
-    assert "height=94" in source
     assert "height=82" not in source
     assert "height=110" not in source
-    # Floor in wrap() so callers cannot reintroduce the 82pt collision.
-    assert "max(float(self.height), 90.0)" in source
+    assert "max(float(self.height), 88.0)" in source
+    fl = _make_flowables()
+    cards = [
+        {"label": "Critical & high", "value": "3", "sub": "1 critical · 2 high"},
+        {"label": "Total findings", "value": "6", "sub": "Across all completed checks"},
+        {"label": "Modules assessed", "value": "4", "sub": "Diagnostic modules in this session"},
+    ]
+    kpi = fl["KPICards"](cards, height=90)
+    _w, h = kpi.wrap(CONTENT_W, 1000)
+    assert h >= 88
 
 
-def test_executive_pdf_keeps_top_risks_on_page_one(tmp_path: Path) -> None:
-    """Page 1 should hold KPIs, verdict, severity, and top risks — not blank space."""
+def test_executive_pdf_page_hierarchy(tmp_path: Path) -> None:
+    """Page 1 is the verdict + scorecard; risks follow; actions and CTA close the brief."""
     _seed_findings()
-    out = tmp_path / "page1-risks.pdf"
-    build_pdf(build_report(), "https://www.oneseventech.com/book-a-call", out)
+    out = tmp_path / "hierarchy.pdf"
+    build_pdf(build_report(collect_git=False), "https://www.oneseventech.com/book-a-call", out)
     pages = PdfReader(str(out)).pages
-    assert len(pages) >= 1
+    assert 2 <= len(pages) <= 3
     page1 = pages[0].extract_text() or ""
-    assert "Top risks for leadership" in page1
-    assert "Severity snapshot" in page1
+    rest = "\n".join((p.extract_text() or "") for p in pages[1:])
+    full = page1 + "\n" + rest
+    assert "ENGINEERING GRADE" in page1 or "Engineering grade" in page1
+    assert "/100" in page1
+    assert "Critical & high" in page1 or "CRITICAL & HIGH" in page1
+    assert "OVERALL GRADE" not in page1
+    assert "Engineering scorecard" in page1
+    for name in (
+        "Maintainability",
+        "Scalability",
+        "Readability",
+        "Documentation",
+        "Technical debt",
+        "Complexity",
+        "Security hotspots",
+        "Delivery & code activity",
+    ):
+        assert name in page1
+    assert "Maintain" not in page1.replace("Maintainability", "")
+    assert "Complex" not in page1.replace("Complexity", "")
+    assert "Top risks for leadership" not in page1
+    assert "Severity snapshot" in rest
+    assert "Top risks for leadership" in rest
+    assert "Priority actions" in full
+    assert "Summary by module" in full
+    assert "Book a call to fix the findings" in full
+    assert "CodeOps" not in full
+    # Worst assessed pillar should appear before stronger ones.
+    assert page1.find("Technical debt") < page1.find("Maintainability")
+    assert page1.find("Not assessed") > page1.find("Scalability")
 
 
 FIVE_PRIORITY_ACTIONS = [
@@ -529,6 +564,71 @@ def test_pdf_source_points_at_book_a_call() -> None:
     source = inspect.getsource(report_pdf)
     assert "oneseventech.com/book-a-call" in source
     assert "BOOK A FIX" not in source
+
+
+def _pdf_line_rects(page) -> list[tuple[str, object]]:
+    lines: list[tuple[str, object]] = []
+    for block in page.get_text("dict").get("blocks") or []:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines") or []:
+            text = "".join(span.get("text") or "" for span in line.get("spans") or []).strip()
+            if text:
+                lines.append((text, line["bbox"]))
+    return lines
+
+
+def test_executive_pdf_pages_have_no_overlapping_text(tmp_path: Path) -> None:
+    """Geometric non-overlap across every page when the scorecard is present."""
+    pymupdf = pytest.importorskip("pymupdf")
+    _seed_findings()
+    out = tmp_path / "no-overlap.pdf"
+    build_pdf(build_report(collect_git=False), "https://www.oneseventech.com/book-a-call", out)
+    doc = pymupdf.open(str(out))
+    assert doc.page_count >= 2
+    page1 = doc[0].get_text() or ""
+    assert "Engineering scorecard" in page1
+    for page in doc:
+        rects = []
+        for text, bbox in _pdf_line_rects(page):
+            rects.append((text, pymupdf.Rect(bbox)))
+        header_cut = 230 if page.number == 0 else 60
+        body = [(t, r) for t, r in rects if r.y0 >= header_cut and r.y1 <= 740]
+        for i, (ta, ra) in enumerate(body):
+            for tb, rb in body[i + 1 :]:
+                overlap = ra & rb
+                if overlap.is_empty:
+                    continue
+                assert overlap.get_area() < 1.5, (
+                    f"page {page.number + 1} text overlap: {ta!r} vs {tb!r} "
+                    f"area={overlap.get_area():.2f}"
+                )
+
+
+def test_grade_hero_and_scorecard_wrap_cover_draw() -> None:
+    from codebase_diagnostics_mcp.tools.report_pdf import prepared_scorecard_rows
+
+    _seed_findings()
+    rep = build_report(collect_git=False)
+    fl = _make_flowables()
+    hero = fl["GradeHero"](
+        {"grade": "C", "color": "#C48A12"},
+        str(rep.get("verdict") or "Action needed."),
+        str((rep.get("scorecard") or {}).get("overall_blurb") or "Context."),
+        "78.6/100",
+    )
+    _w, h = hero.wrap(CONTENT_W, 1000)
+    assert h >= hero.TILE + 2 * hero.PAD
+    rows = prepared_scorecard_rows(rep)
+    table = fl["ScorecardTable"](rows)
+    _w, th = table.wrap(CONTENT_W, 1000)
+    assert th == table.HEADER_H + max(1, len(rows)) * table.ROW_H
+    assessed = [r for r in rows if r["assessed"]]
+    missing = [r for r in rows if not r["assessed"]]
+    scores = [r["score"] for r in assessed]
+    assert scores == sorted(scores)
+    assert rows[: len(assessed)] == assessed
+    assert rows[len(assessed) :] == missing
 
 
 def test_to_pdf_direct_and_markdown_helpers(tmp_path: Path) -> None:

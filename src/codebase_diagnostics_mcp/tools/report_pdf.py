@@ -1,14 +1,11 @@
 """OneSeven Tech branded Codebase executive brief PDF (ReportLab).
 
-Mirrors the AWS Diagnostics MCP executive brief (PR #30 / build_pdf): 1–2 pages
-for leadership with deck colors, Inter typography, logo cover/footer, grade
-letter + headline verdict, KPI tiles, top risks with business impact, priority
-actions, and the dark book-a-call CTA.
+Keeps the AWS Diagnostics executive brief visual system (Inter, deck colors,
+cover header, inner header, footer, CTA) and organizes the Codebase brief as:
 
-Optional eight-pillar scorecard slot: when ``rep["scorecard"]`` (or
-``rep["pillars"]``) is present, a compact scorecard section is rendered; otherwise
-the slot is skipped so concurrent scorecard work can land without breaking this
-brief.
+- Page 1: hero grade + verdict, three KPI tiles, engineering scorecard table
+- Page 2: severity snapshot and top risks
+- Page 3 (or the rest of page 2 when it fits): priority actions, module summary, CTA
 """
 
 from __future__ import annotations
@@ -56,6 +53,59 @@ PAGE_W, PAGE_H = 612.0, 792.0
 MARGIN_X = 42.0
 CONTENT_W = PAGE_W - 2 * MARGIN_X
 FOOTER_Y = 30.0
+
+# One spacing scale for the brief.
+SPACE_XS = 4.0
+SPACE_SM = 8.0
+SPACE_MD = 12.0
+SPACE_LG = 16.0
+SPACE_XL = 24.0
+
+PILLAR_DISPLAY_NAMES = {
+    "maintainability": "Maintainability",
+    "scalability": "Scalability",
+    "readability": "Readability",
+    "documentation": "Documentation",
+    "technical_debt": "Technical debt",
+    "complexity": "Complexity",
+    "security_hotspots": "Security hotspots",
+    "delivery_code_activity": "Delivery & code activity",
+    "Maintainability": "Maintainability",
+    "Scalability": "Scalability",
+    "Readability": "Readability",
+    "Documentation": "Documentation",
+    "Technical Debt": "Technical debt",
+    "Complexity": "Complexity",
+    "Security Hotspots": "Security hotspots",
+    "Delivery & Code Activity": "Delivery & code activity",
+}
+
+PILLAR_WHY = {
+    "maintainability": "How safely the team can change this code.",
+    "scalability": "Headroom and packaging as the product grows.",
+    "readability": "Whether people can find and follow the code.",
+    "documentation": "README, docs, and security-policy signals.",
+    "technical_debt": "Deferred work that slows every change.",
+    "complexity": "Modules that are costly to change or easy to break.",
+    "security_hotspots": "Licenses, secret patterns, and dependency pins.",
+    "delivery_code_activity": "Cycle time, releases, and recent activity.",
+}
+
+GRADE_COLORS = {
+    "A": "#1FB89A",
+    "B": ACCENT_DARK,
+    "C": "#C48A12",
+    "D": "#E07A2F",
+    "F": "#D92D20",
+}
+
+GRADE_CHIP = {
+    "A": ("#067647", "#D1FADF"),
+    "B": (ACCENT_DARK, "#E8EBFF"),
+    "C": ("#854A0E", "#FEF0C7"),
+    "D": ("#B93815", "#FFE6D5"),
+    "F": ("#B42318", "#FEE4E2"),
+}
 
 _FONTS: dict[str, str] | None = None
 
@@ -435,6 +485,112 @@ def _priority_actions(rep: dict[str, Any], findings: list[dict[str, Any]], limit
     return actions
 
 
+_SNAKE_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+
+
+def _plain_leadership_text(text: str) -> str:
+    """Strip internal jargon and raw keys from customer-facing scorecard copy."""
+    cleaned = format_untrusted_plain(text or "")
+    cleaned = re.sub(r"(?i)codeops", "engineering", cleaned)
+    cleaned = _SNAKE_RE.sub(lambda m: m.group(1).replace("_", " "), cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _pillar_display_name(pillar: dict[str, Any]) -> str:
+    pid = str(pillar.get("id") or "")
+    name = str(pillar.get("name") or pillar.get("pillar") or "")
+    return (
+        PILLAR_DISPLAY_NAMES.get(pid)
+        or PILLAR_DISPLAY_NAMES.get(name)
+        or _plain_leadership_text(name)
+        or "Pillar"
+    )
+
+
+def _pillar_key(pillar: dict[str, Any]) -> str:
+    pid = str(pillar.get("id") or "").strip()
+    if pid:
+        return pid
+    name = str(pillar.get("name") or pillar.get("pillar") or "")
+    for key, label in PILLAR_DISPLAY_NAMES.items():
+        if "_" in key and label.lower() == name.lower():
+            return key
+    return name.lower().replace(" ", "_").replace("&", "").replace("__", "_")
+
+
+def _pillar_assessed(pillar: dict[str, Any]) -> bool:
+    if pillar.get("assessed") is False:
+        return False
+    grade = str(pillar.get("grade") or "").strip()
+    if grade in {"", "—", "-", "n/a", "N/A", "?"}:
+        return False
+    return pillar.get("score") is not None or grade in GRADE_COLORS
+
+
+def _format_score(score: Any) -> str:
+    if score is None or score == "":
+        return "—"
+    try:
+        num = float(score)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(num - round(num)) < 0.05:
+        return f"{int(round(num))}/100"
+    return f"{num:.1f}/100"
+
+
+def _leadership_pillar_why(pillar: dict[str, Any], *, assessed: bool) -> str:
+    key = _pillar_key(pillar)
+    if assessed:
+        canned = PILLAR_WHY.get(key)
+        if canned:
+            return canned
+        why = _plain_leadership_text(str(pillar.get("why") or ""))
+        return why or "Assessed from the completed diagnostic checks."
+    reason = _plain_leadership_text(str(pillar.get("reason") or pillar.get("why") or ""))
+    lowered = reason.lower()
+    if "documentation" in lowered:
+        return "Documentation signals were unavailable."
+    if "dora" in lowered or "cycle time" in lowered or "delivery" in lowered:
+        return "Delivery metrics were unavailable."
+    if not reason:
+        return "Required checks were not completed for this pillar."
+    if "unavailable" in lowered or "not run" in lowered or "not assessed" in lowered:
+        return reason[0].upper() + reason[1:]
+    return reason
+
+
+def prepared_scorecard_rows(rep: dict[str, Any]) -> list[dict[str, Any]]:
+    """Scorecard rows for the PDF: worst assessed first, not-assessed last."""
+    rows: list[dict[str, Any]] = []
+    for pillar in _scorecard_pillars(rep):
+        assessed = _pillar_assessed(pillar)
+        score = pillar.get("score") if assessed else None
+        try:
+            score_num = float(score) if score is not None else None
+        except (TypeError, ValueError):
+            score_num = None
+            assessed = False
+        grade = str(pillar.get("grade") or "—") if assessed else "—"
+        rows.append(
+            {
+                "id": _pillar_key(pillar),
+                "name": _pillar_display_name(pillar),
+                "grade": grade if assessed else "—",
+                "score": score_num,
+                "score_label": _format_score(score_num) if assessed else "—",
+                "why": _leadership_pillar_why(pillar, assessed=assessed),
+                "assessed": assessed,
+            }
+        )
+    assessed_rows = sorted(
+        [r for r in rows if r["assessed"]],
+        key=lambda r: (float(r["score"] if r["score"] is not None else 999), r["name"]),
+    )
+    missing = [r for r in rows if not r["assessed"]]
+    return assessed_rows + missing
+
+
 def _scorecard_pillars(rep: dict[str, Any]) -> list[dict[str, Any]]:
     """Optional eight-pillar A–F scorecard data (rendered only when present).
 
@@ -475,7 +631,7 @@ def _make_flowables():
         def wrap(self, aw, ah):
             self.width = aw
             # Floor so label + value + caption never collide (do not regress to 82).
-            self.height = max(float(self.height), 90.0)
+            self.height = max(float(self.height), 88.0)
             return aw, self.height
 
         def draw(self):
@@ -667,13 +823,45 @@ def _make_flowables():
             c.line(22, ly - 1.5, 22 + sw, ly - 1.5)
             c.linkURL(self.link, (22, ly - 3, 22 + sw, ly + 9), relative=1, thickness=0)
 
-    class GradeVerdict(Flowable):
-        def __init__(self, grade: dict[str, str], verdict: str, height: float = 70):
+    class GradeHero(Flowable):
+        """One hero row: grade tile (letter, score, Engineering grade) + verdict."""
+
+        TILE = 88.0
+        PAD = 12.0
+        VERDICT_SIZE = 12.0
+        VERDICT_LEADING = 15.0
+        CONTEXT_SIZE = 8.0
+
+        def __init__(
+            self,
+            grade: dict[str, str],
+            verdict: str,
+            context: str,
+            score_label: str,
+        ):
             super().__init__()
-            self.grade, self.verdict, self.height = grade, verdict, height
+            self.grade = grade
+            self.verdict = verdict
+            self.context = context
+            self.score_label = score_label
+            self.height = self.TILE + 2 * self.PAD
+
+        def _layout(self, width: float):
+            text_x = self.PAD + self.TILE + SPACE_LG
+            text_w = max(80.0, width - text_x - self.PAD)
+            lines = _wrap(self.verdict, F["b"], self.VERDICT_SIZE, text_w)[:3]
+            context = _wrap(self.context, F["r"], self.CONTEXT_SIZE, text_w)[:1]
+            text_h = (
+                len(lines) * self.VERDICT_LEADING
+                + SPACE_SM
+                + (self.CONTEXT_SIZE + 2 if context and context[0] else 0)
+            )
+            height = max(self.TILE + 2 * self.PAD, text_h + 2 * self.PAD)
+            return lines, context, text_x, height
 
         def wrap(self, aw, ah):
             self.width = aw
+            self.lines, self.context_lines, self.text_x, self.height = self._layout(aw)
             return aw, self.height
 
         def draw(self):
@@ -683,22 +871,38 @@ def _make_flowables():
             c.setStrokeColor(_hex(LINE))
             c.setLineWidth(0.6)
             c.roundRect(0, 0, w, h, 10, stroke=1, fill=1)
-            box = 58
-            c.setFillColor(_hex(self.grade.get("color", ACCENT)))
-            c.roundRect(12, (h - box) / 2, box, box, 10, stroke=0, fill=1)
+
+            tile_x = self.PAD
+            tile_y = (h - self.TILE) / 2
+            letter = str(self.grade.get("grade") or "?")
+            color = self.grade.get("color") or GRADE_COLORS.get(letter, ACCENT)
+            c.setFillColor(_hex(color))
+            c.roundRect(tile_x, tile_y, self.TILE, self.TILE, 12, stroke=0, fill=1)
             c.setFillColor(_hex(WHITE))
-            c.setFont(F["b"], 28 if len(self.grade.get("grade", "?")) == 1 else 22)
-            c.drawCentredString(12 + box / 2, h / 2 - 9, self.grade.get("grade", "?"))
-            x = 12 + box + 16
-            c.setFillColor(_hex(self.grade.get("color", ACCENT)))
-            c.setFont(F["sb"], 7.2)
-            c.drawString(x, h - 22, self.grade.get("label", "Risk grade").upper(), charSpace=0.7)
+            c.setFont(F["b"], 32 if len(letter) == 1 else 22)
+            c.drawCentredString(tile_x + self.TILE / 2, tile_y + 42, letter)
+            c.setFont(F["sb"], 8.6)
+            c.drawCentredString(tile_x + self.TILE / 2, tile_y + 26, self.score_label)
+            c.setFont(F["sb"], 5.8)
+            c.drawCentredString(
+                tile_x + self.TILE / 2,
+                tile_y + 13,
+                "ENGINEERING GRADE",
+                charSpace=0.3,
+            )
+
+            x = self.text_x
+            y = h - self.PAD - self.VERDICT_SIZE
             c.setFillColor(_hex(INK))
-            c.setFont(F["b"], 12.5)
-            y = h - 42
-            for ln in _wrap(self.verdict, F["b"], 12.5, w - x - 14)[:3]:
+            c.setFont(F["b"], self.VERDICT_SIZE)
+            for ln in self.lines:
                 c.drawString(x, y, ln)
-                y -= 15
+                y -= self.VERDICT_LEADING
+            if self.context_lines and self.context_lines[0]:
+                y -= SPACE_XS
+                c.setFillColor(_hex(MUTED))
+                c.setFont(F["r"], self.CONTEXT_SIZE)
+                c.drawString(x, y, self.context_lines[0])
 
     class TopRiskCards(Flowable):
         def __init__(self, risks: list[dict[str, Any]]):
@@ -713,8 +917,8 @@ def _make_flowables():
                 t_lines = _wrap(r["title"], F["sb"], 9.2, text_w)[:2]
                 i_lines = _wrap(r["impact"], F["r"], 8.0, text_w)[:2]
                 rows.append((r, t_lines, i_lines))
-                h += 14 + len(t_lines) * 12 + len(i_lines) * 10 + 10
-            return rows, max(h, 24)
+                h += 18 + len(t_lines) * 12 + len(i_lines) * 10 + 14
+            return rows, max(h, 28)
 
         def wrap(self, aw, ah):
             self.width = aw
@@ -730,12 +934,12 @@ def _make_flowables():
                 c.drawString(0, y - 14, "No prioritized risks in this scan.")
                 return
             for r, t_lines, i_lines in self.rows:
-                block = 14 + len(t_lines) * 12 + len(i_lines) * 10 + 6
+                block = 18 + len(t_lines) * 12 + len(i_lines) * 10 + 10
                 y -= block
                 c.setFillColor(_hex(SURFACE))
                 c.setStrokeColor(_hex(LINE))
                 c.setLineWidth(0.5)
-                c.roundRect(0, y, self.width, block - 4, 8, stroke=1, fill=1)
+                c.roundRect(0, y, self.width, block - 6, 8, stroke=1, fill=1)
                 sev = r["severity"] if r["severity"] in SEVERITY_STYLE else "info"
                 st = SEVERITY_STYLE[sev]
                 label = st["label"].upper()
@@ -743,11 +947,11 @@ def _make_flowables():
                 tw = c.stringWidth(label, F["b"], 6.2) + 0.3 * len(label)
                 pw = tw + 12
                 c.setFillColor(_hex(st["bg"]))
-                c.roundRect(10, y + block - 22, pw, 13, 6.5, stroke=0, fill=1)
+                c.roundRect(10, y + block - 26, pw, 13, 6.5, stroke=0, fill=1)
                 c.setFillColor(_hex(st["fg"]))
-                c.drawString(16, y + block - 18.1, label, charSpace=0.3)
+                c.drawString(16, y + block - 22.1, label, charSpace=0.3)
                 tx = 10 + max(pw, 66) + 10
-                ty = y + block - 20
+                ty = y + block - 24
                 c.setFillColor(_hex(INK))
                 c.setFont(F["sb"], 9.2)
                 for ln in t_lines:
@@ -813,9 +1017,9 @@ def _make_flowables():
     class ModuleSummary(Flowable):
         """Compact module roll-up for leadership (name + findings + key signal)."""
 
-        ROW_H = 16.0
-        TOP_PAD = 12.0
-        BOTTOM_PAD = 4.0
+        ROW_H = 22.0
+        TOP_PAD = 10.0
+        BOTTOM_PAD = 6.0
 
         def __init__(self, modules: list[dict[str, str]]):
             super().__init__()
@@ -836,75 +1040,142 @@ def _make_flowables():
                 c.setFont(F["r"], 8.5)
                 c.drawString(0, y, "No modules assessed yet.")
                 return
-            for mod in self.modules:
+            for i, mod in enumerate(self.modules):
+                row_bottom = y - self.ROW_H + 6
+                if i % 2 == 0:
+                    c.setFillColor(_hex(SURFACE))
+                    c.roundRect(0, row_bottom, self.width, self.ROW_H - 2, 6, stroke=0, fill=1)
                 c.setFillColor(_hex(INK))
                 c.setFont(F["sb"], 8.5)
-                c.drawString(0, y, mod.get("label", ""))
+                c.drawString(10, y - 8, mod.get("label", ""))
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.0)
-                c.drawRightString(self.width, y, mod.get("detail", ""))
+                c.drawRightString(self.width - 10, y - 8, mod.get("detail", ""))
                 y -= self.ROW_H
 
-    class ScorecardStrip(Flowable):
-        """Optional eight-pillar A–F strip — only drawn when pillar data exists.
+    class ScorecardTable(Flowable):
+        """Eight-pillar table: name, grade chip, score, bar, one-line why."""
 
-        Kept compact (~40pt) so KPIs, verdict, severity, scorecard, and top risks
-        can still share page 1 of the executive brief.
-        """
+        HEADER_H = 16.0
+        ROW_H = 24.0
+        NAME_W = 138.0
+        CHIP_W = 36.0
+        SCORE_W = 58.0
+        BAR_W = 62.0
 
-        def __init__(self, pillars: list[dict[str, Any]]):
+        def __init__(self, rows: list[dict[str, Any]]):
             super().__init__()
-            self.pillars = pillars[:8]
+            self.rows = list(rows or [])[:8]
 
         def wrap(self, aw, ah):
             self.width = aw
-            self.height = 40 if self.pillars else 0
+            n = max(1, len(self.rows))
+            self.height = self.HEADER_H + n * self.ROW_H
             return aw, self.height
 
         def draw(self):
-            if not self.pillars:
-                return
             c = self.canv
-            n = len(self.pillars)
-            gap = 4
-            w = (self.width - gap * (n - 1)) / n
-            for i, p in enumerate(self.pillars):
-                x = i * (w + gap)
-                grade = str(p.get("grade") or p.get("score") or "?")
-                name = format_untrusted_plain(p.get("name") or p.get("pillar") or f"P{i+1}")
-                c.setFillColor(_hex(SURFACE))
-                c.setStrokeColor(_hex(LINE))
-                c.setLineWidth(0.5)
-                c.roundRect(x, 0, w, 38, 5, stroke=1, fill=1)
-                c.setFillColor(_hex(ACCENT_DARK))
-                c.setFont(F["b"], 12)
-                c.drawCentredString(x + w / 2, 16, grade[:2])
+            w, h = self.width, self.height
+            c.setFillColor(_hex(SURFACE))
+            c.setStrokeColor(_hex(LINE))
+            c.setLineWidth(0.6)
+            c.roundRect(0, 0, w, h, 8, stroke=1, fill=1)
+
+            y = h - self.HEADER_H
+            c.setFillColor(_hex(SURFACE_2))
+            c.rect(1, y, w - 2, self.HEADER_H - 1, stroke=0, fill=1)
+            c.setFillColor(_hex(MUTED))
+            c.setFont(F["sb"], 6.4)
+            why_x = 10 + self.NAME_W + self.CHIP_W + self.SCORE_W + self.BAR_W + 10
+            c.drawString(10, y + 6, "PILLAR", charSpace=0.4)
+            c.drawString(10 + self.NAME_W, y + 6, "GRADE", charSpace=0.4)
+            c.drawString(10 + self.NAME_W + self.CHIP_W, y + 6, "SCORE", charSpace=0.4)
+            c.drawString(10 + self.NAME_W + self.CHIP_W + self.SCORE_W, y + 6, "", charSpace=0.4)
+            c.drawString(why_x, y + 6, "WHY", charSpace=0.4)
+
+            if not self.rows:
                 c.setFillColor(_hex(MUTED))
-                c.setFont(F["r"], 5.2)
-                # Prefer short labels so eight pillars fit on one row.
-                short = {
-                    "Maintainability": "Maintain",
-                    "Scalability": "Scale",
-                    "Readability": "Read",
-                    "Documentation": "Docs",
-                    "Technical Debt": "Debt",
-                    "Complexity": "Complex",
-                    "Security Hotspots": "Security",
-                    "Delivery & Code Activity": "Delivery",
-                }.get(name, name)
-                label = short if len(short) <= 10 else short[:9] + "…"
-                c.drawCentredString(x + w / 2, 5, label)
+                c.setFont(F["r"], 8.0)
+                c.drawString(10, self.ROW_H / 2 - 2, "No pillar scores in this scan.")
+                return
+
+            for i, row in enumerate(self.rows):
+                row_top = h - self.HEADER_H - i * self.ROW_H
+                row_y = row_top - self.ROW_H
+                assessed = bool(row.get("assessed"))
+                if i % 2 == 1:
+                    c.setFillColor(_hex("#FBFBFC" if assessed else "#F4F5F7"))
+                    c.rect(1, row_y, w - 2, self.ROW_H, stroke=0, fill=1)
+                elif not assessed:
+                    c.setFillColor(_hex("#F4F5F7"))
+                    c.rect(1, row_y, w - 2, self.ROW_H, stroke=0, fill=1)
+                c.setStrokeColor(_hex(LINE))
+                c.setLineWidth(0.4)
+                c.line(8, row_y, w - 8, row_y)
+
+                ink = INK if assessed else MUTED
+                muted = MUTED
+                baseline = row_y + 9
+                c.setFillColor(_hex(ink))
+                c.setFont(F["sb"], 8.0)
+                name = str(row.get("name") or "Pillar")
+                c.drawString(10, baseline, name)
+
+                grade = str(row.get("grade") or "—")
+                chip_x = 10 + self.NAME_W
+                chip_y = row_y + 6
+                if assessed and grade in GRADE_CHIP:
+                    fg, bg = GRADE_CHIP[grade]
+                    c.setFillColor(_hex(bg))
+                    c.roundRect(chip_x, chip_y, 22, 14, 7, stroke=0, fill=1)
+                    c.setFillColor(_hex(fg))
+                    c.setFont(F["b"], 8.0)
+                    c.drawCentredString(chip_x + 11, chip_y + 3.5, grade)
+                else:
+                    c.setFillColor(_hex("#E4E7EC"))
+                    c.roundRect(chip_x, chip_y, 22, 14, 7, stroke=0, fill=1)
+                    c.setFillColor(_hex(MUTED))
+                    c.setFont(F["sb"], 7.0)
+                    c.drawCentredString(chip_x + 11, chip_y + 4, "—")
+
+                c.setFillColor(_hex(ink))
+                c.setFont(F["m"], 7.6)
+                c.drawString(10 + self.NAME_W + self.CHIP_W, baseline, str(row.get("score_label") or "—"))
+
+                bar_x = 10 + self.NAME_W + self.CHIP_W + self.SCORE_W
+                bar_y = row_y + 10
+                bar_h = 6
+                c.setFillColor(_hex("#E5E7EB"))
+                c.roundRect(bar_x, bar_y, self.BAR_W, bar_h, 3, stroke=0, fill=1)
+                if assessed and row.get("score") is not None:
+                    fill_w = max(3.0, self.BAR_W * max(0.0, min(100.0, float(row["score"]))) / 100.0)
+                    c.setFillColor(_hex(GRADE_COLORS.get(grade, ACCENT)))
+                    c.roundRect(bar_x, bar_y, fill_w, bar_h, 3, stroke=0, fill=1)
+
+                why = str(row.get("why") or "")
+                if not assessed and not why.lower().startswith("not assessed"):
+                    why = f"Not assessed — {why}" if why else "Not assessed"
+                c.setFillColor(_hex(muted))
+                c.setFont(F["r"], 7.0)
+                max_why = w - why_x - 10
+                wrapped = _wrap(why, F["r"], 7.0, max_why) or [""]
+                line = wrapped[0]
+                if len(wrapped) > 1 or c.stringWidth(line, F["r"], 7.0) > max_why:
+                    while line and c.stringWidth(line + "…", F["r"], 7.0) > max_why:
+                        line = line[:-1]
+                    line = line.rstrip(" ,;.") + "…"
+                c.drawString(why_x, baseline, line)
 
     return {
         "KPICards": KPICards,
         "SeverityBreakdown": SeverityBreakdown,
         "SectionTitle": SectionTitle,
         "CTABox": CTABox,
-        "GradeVerdict": GradeVerdict,
+        "GradeHero": GradeHero,
         "TopRiskCards": TopRiskCards,
         "PriorityActions": PriorityActions,
         "ModuleSummary": ModuleSummary,
-        "ScorecardStrip": ScorecardStrip,
+        "ScorecardTable": ScorecardTable,
     }
 
 
@@ -1105,15 +1376,15 @@ def _module_rows(rep: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
-    """Render the OneSeven Tech branded 1–2 page executive brief for leadership."""
+    """Render the OneSeven Tech branded executive brief for leadership."""
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.pdfgen import canvas as pdfcanvas
     from reportlab.platypus import (
         BaseDocTemplate,
-        CondPageBreak,
         Frame,
         KeepTogether,
         NextPageTemplate,
+        PageBreak,
         PageTemplate,
         Paragraph,
         Spacer,
@@ -1145,20 +1416,27 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             "color": str(rep.get("overall_color") or grade.get("color") or ACCENT_DARK),
             "blurb": str(rep.get("overall_blurb") or grade.get("blurb") or ""),
         }
+    letter = str(grade.get("grade") or "?")
+    if letter in GRADE_COLORS:
+        grade["color"] = GRADE_COLORS[letter]
+        if scorecard.get("overall_grade"):
+            grade["label"] = f"Engineering grade {letter}"
     verdict = rep.get("verdict") or _headline_verdict(rep, grade)
     risks = _top_risks(findings, limit=5)
     actions = _priority_actions(rep, findings, limit=5)
-    pillars = _scorecard_pillars(rep)
+    score_rows = prepared_scorecard_rows(rep)
     module_rows = _module_rows(rep)
+    overall_score = scorecard.get("overall_score")
+    if overall_score is None:
+        overall_score = rep.get("overall_score")
+    score_label = _format_score(overall_score) if overall_score is not None else "—"
+    context = _plain_leadership_text(
+        str(scorecard.get("overall_blurb") or grade.get("blurb") or grade.get("label") or "")
+    )
+    if context and context.lower() in str(verdict).lower():
+        context = ""
 
     cards = [
-        {
-            "label": "Overall grade",
-            "value": str(grade.get("grade") or "?"),
-            "sub": grade.get("label") or "Risk grade",
-            "accent": grade.get("color") or ACCENT,
-            "value_color": grade.get("color") or INK,
-        },
         {
             "label": "Critical & high",
             "value": str(crit_high),
@@ -1167,15 +1445,15 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             "value_color": "#B42318" if crit_high else INK,
         },
         {
-            "label": "Modules assessed",
-            "value": str(modules_run),
-            "sub": "Diagnostic modules in this session",
-            "accent": ACCENT,
-        },
-        {
             "label": "Total findings",
             "value": str(total),
             "sub": "Across all completed checks",
+            "accent": ACCENT,
+        },
+        {
+            "label": "Modules assessed",
+            "value": str(modules_run),
+            "sub": "Diagnostic modules in this session",
             "accent": ACCENT,
         },
     ]
@@ -1232,39 +1510,32 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     )
 
     story: list[Any] = [NextPageTemplate("inner")]
-    # Compact page-1 stack: KPIs → verdict → [scorecard] → severity → top risks.
-    # When the optional eight-pillar strip is present, tighten the stack so
-    # top risks still land on page 1 with the scorecard.
-    tight = bool(pillars)
-    if tight:
-        story.append(fl["KPICards"](cards, height=90))
-    else:
-        story.append(fl["KPICards"](cards, height=94))
-    story.append(Spacer(1, 4 if tight else 8))
-    story.append(fl["GradeVerdict"](grade, str(verdict), height=54 if tight else 64))
-    story.append(Spacer(1, 4 if tight else 8))
-
-    # Optional scorecard strip (eight-pillar A–F) — skipped when empty.
-    if pillars:
+    # Page 1 — the verdict: hero grade, three KPIs, engineering scorecard table.
+    story.append(fl["GradeHero"](grade, str(verdict), context, score_label))
+    story.append(Spacer(1, SPACE_MD))
+    story.append(fl["KPICards"](cards, height=90))
+    story.append(Spacer(1, SPACE_MD))
+    if score_rows:
         story.append(
             fl["SectionTitle"](
                 "Engineering scorecard",
-                "CodeOps eight-pillar A–F grades.",
+                "Worst pillars first, with a plain-English reason for each grade.",
             )
         )
-        story.append(Spacer(1, 2))
-        story.append(fl["ScorecardStrip"](pillars))
-        story.append(Spacer(1, 3))
+        story.append(Spacer(1, SPACE_SM))
+        story.append(fl["ScorecardTable"](score_rows))
+    story.append(PageBreak())
 
+    # Page 2 — the risks. Remaining sections flow here or onto page 3.
     story.append(
         fl["SectionTitle"](
             "Severity snapshot",
             "Distribution of codebase health, debt, QA, and delivery findings.",
         )
     )
-    story.append(Spacer(1, 2 if tight else 3))
-    story.append(fl["SeverityBreakdown"](counts, height=34 if tight else 40))
-    story.append(Spacer(1, 2 if tight else 4))
+    story.append(Spacer(1, SPACE_SM))
+    story.append(fl["SeverityBreakdown"](counts, height=44))
+    story.append(Spacer(1, SPACE_MD))
     if incomplete:
         notice = incomplete
         if not findings:
@@ -1273,14 +1544,11 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Do not treat this repository as clean."
             )
         story.append(Paragraph(format_untrusted_for_html(notice), body))
-        story.append(Spacer(1, 3 if tight else 4))
+        story.append(Spacer(1, SPACE_MD))
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
-        story.append(Spacer(1, 3 if tight else 4))
-    # Untrusted GitHub text is still sanitized via format_untrusted_* helpers;
-    # do not print a customer-facing untrusted-data disclaimer in the leadership brief.
+        story.append(Spacer(1, SPACE_MD))
 
-    top_n = 3 if tight else 4
     story.append(
         KeepTogether(
             [
@@ -1288,31 +1556,14 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "Top risks for leadership",
                     "Plain-English risks with business impact. Full technical detail stays in Markdown.",
                 ),
-                Spacer(1, 2 if tight else 4),
-                fl["TopRiskCards"](risks[:top_n]),
+                Spacer(1, SPACE_SM),
+                fl["TopRiskCards"](risks[:5]),
             ]
         )
     )
-    story.append(Spacer(1, 8))
-
-    if module_rows:
-        story.append(
-            KeepTogether(
-                [
-                    fl["SectionTitle"](
-                        "Summary by module",
-                        "What each diagnostic module surfaced for this repository.",
-                    ),
-                    Spacer(1, 3),
-                    fl["ModuleSummary"](module_rows),
-                ]
-            )
-        )
-        story.append(Spacer(1, 8))
+    story.append(PageBreak())
 
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper codebase review?"
-    # Cap at 5; keep actions together, then flow the CTA below (or onto the next
-    # page) — never KeepTogether actions+CTA, which hid a height-underrun overlap.
     story.append(
         KeepTogether(
             [
@@ -1320,28 +1571,39 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "Priority actions",
                     "What to ask the team to do first — sequenced by business risk.",
                 ),
-                Spacer(1, 4),
+                Spacer(1, SPACE_SM),
                 fl["PriorityActions"](actions[:5]),
             ]
         )
     )
-    story.append(Spacer(1, 12))
-    cta_block_h = 124 + 4 + 28  # CTABox default + spacer + disclaimer lines
-    story.append(CondPageBreak(cta_block_h))
-    story.append(
-        KeepTogether(
+    story.append(Spacer(1, SPACE_XL))
+
+    closing: list[Any] = []
+    if module_rows:
+        closing.extend(
             [
-                fl["CTABox"](link, headline),
-                Spacer(1, 4),
-                Paragraph(
-                    "Prepared by OneSeven Tech for leadership sharing. This assessment used "
-                    "read-only GitHub access and did not change any repository contents. "
-                    "Book a call: https://www.oneseventech.com/book-a-call",
-                    disc,
+                fl["SectionTitle"](
+                    "Summary by module",
+                    "What each diagnostic module surfaced for this repository.",
                 ),
+                Spacer(1, SPACE_SM),
+                fl["ModuleSummary"](module_rows),
+                Spacer(1, SPACE_LG),
             ]
         )
+    closing.extend(
+        [
+            fl["CTABox"](link, headline),
+            Spacer(1, SPACE_XS),
+            Paragraph(
+                "Prepared by OneSeven Tech for leadership sharing. This assessment used "
+                "read-only GitHub access and did not change any repository contents. "
+                "Book a call: https://www.oneseventech.com/book-a-call",
+                disc,
+            ),
+        ]
     )
+    story.append(KeepTogether(closing))
 
     class NumberedCanvas(pdfcanvas.Canvas):
         def __init__(self, *a, **k):
