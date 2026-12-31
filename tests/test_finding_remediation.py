@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from codebase_diagnostics_mcp.models import Severity
 from codebase_diagnostics_mcp.present import present_tool_result
 from codebase_diagnostics_mcp.remediation import (
     BOOK_A_CALL_URL,
@@ -20,9 +21,8 @@ from codebase_diagnostics_mcp.tools.dora import measure_dora_velocity
 from codebase_diagnostics_mcp.tools.full_audit import run_full_codebase_audit
 from codebase_diagnostics_mcp.tools.qa import assess_qa_testing_maturity
 from codebase_diagnostics_mcp.tools.refactor import assess_refactor_vs_rebuild
-from codebase_diagnostics_mcp.tools.report import generate_executive_report, to_html, to_markdown, build_report
+from codebase_diagnostics_mcp.tools.report import build_report, generate_executive_report, to_html, to_markdown, to_pdf
 from codebase_diagnostics_mcp.tools.stack import inventory_tech_stack
-from codebase_diagnostics_mcp.models import Severity
 
 # Categories each diagnostic module is expected to be able to emit.
 MODULE_CATEGORIES = {
@@ -165,9 +165,10 @@ def test_presentation_includes_remediation_and_cta(mock_github):
 
 def test_executive_report_markdown_and_html_include_remediation(mock_github):
     run_full_codebase_audit("acme", "widgets")
-    result = generate_executive_report(format="markdown")
-    md = result["summary"]["markdown"]
-    html = result["summary"]["html"]
+    md_result = generate_executive_report(format="markdown")
+    md = md_result["summary"]["markdown"]
+    html_result = generate_executive_report(format="html")
+    html = html_result["summary"]["html"] or html_result["summary"]["content"]
 
     assert "Why it matters" in md
     assert "Steps to fix" in md
@@ -204,7 +205,30 @@ def test_dashboard_html_surfaces_remediation_fields():
     assert "fix_commands" in html
     assert "get_help" in html
     assert "book-a-call" in html
+    assert "Book a call to fix the findings" in html
     assert "Commands to run yourself" in html
     assert "renderDiagnostics" in html
+    assert "scorecardTable" in html
     assert 'case "audit"' in html
     assert 'case "full_audit"' in html
+
+
+def test_executive_pdf_stays_leadership_level_without_fix_commands(mock_github, tmp_path):
+    """PDF brief should not dump shell fix commands; Markdown still has them."""
+    from pypdf import PdfReader
+
+    run_full_codebase_audit("acme", "widgets")
+    rep = build_report()
+    md = to_markdown(rep)
+    assert "Commands to run yourself" in md
+    assert any((f.get("fix_commands") or []) for f in rep.get("findings") or [])
+
+    pdf_path = tmp_path / "brief.pdf"
+    to_pdf(rep, BOOK_A_CALL_URL, pdf_path)
+    text = "\n".join((p.extract_text() or "") for p in PdfReader(str(pdf_path)).pages)
+    assert "Book a call to fix the findings" in text
+    assert "oneseventech.com/book-a-call" in text
+    assert "npm i --package-lock-only" not in text
+    assert "pytest --cov=" not in text
+    assert "cat > .github/workflows/ci.yml" not in text
+    assert "Commands to run yourself" not in text

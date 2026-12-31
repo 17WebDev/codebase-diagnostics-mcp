@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..models import Severity
+from ..scoring.metrics import path_flags
 from ._common import (
     AI_HINT_RE,
     WRAPPER_HINTS,
@@ -98,8 +99,10 @@ def run_tech_due_diligence(
                     )
                 )
 
-        has_readme = any(p.lower() in {"readme.md", "readme.rst", "readme"} for p in paths)
-        has_docs = any(p.startswith("docs/") or p.startswith("documentation/") for p in paths)
+        flags = path_flags(paths)
+        has_readme = flags["has_readme"]
+        has_docs = flags["has_docs_dir"]
+        has_security_md = flags["has_security_md"]
         if not has_readme:
             findings.append(
                 finding(
@@ -134,6 +137,8 @@ def run_tech_due_diligence(
             "ai_indicator_hits": ai_hits,
             "has_readme": has_readme,
             "has_docs_dir": has_docs,
+            "has_security_md": has_security_md,
+            "has_dependabot": flags["has_dependabot"],
             "topics": meta.get("topics") or [],
             "description": meta.get("description"),
             "plugin_readiness_score": plugin_readiness,

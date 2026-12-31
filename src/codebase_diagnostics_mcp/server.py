@@ -84,7 +84,7 @@ TOOL_TITLES: dict[str, str] = {
     "measure_dora_velocity": "DORA / Engineering Velocity",
     "inventory_tech_stack": "Tech Stack Inventory",
     "run_full_codebase_audit": "Full Codebase Audit",
-    "generate_executive_report": "Shareable Executive Report",
+    "generate_executive_report": "Shareable Executive Brief (PDF)",
 }
 
 TOOL_KINDS: dict[str, str] = {

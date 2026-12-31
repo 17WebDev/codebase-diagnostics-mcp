@@ -12,9 +12,8 @@ from typing import Any
 from .untrusted import clean_untrusted_text
 
 BOOK_A_CALL_URL = "https://www.oneseventech.com/book-a-call"
-REMEDIATION_SECTION_CTA = (
-    f"Want us to fix these for you? Book a call: {BOOK_A_CALL_URL}"
-)
+CTA_TEXT = "Book a call to fix the findings"
+REMEDIATION_SECTION_CTA = f"{CTA_TEXT}: {BOOK_A_CALL_URL}"
 
 EFFORT_QUICK = "Quick (<15 min)"
 EFFORT_MEDIUM = "Medium"
