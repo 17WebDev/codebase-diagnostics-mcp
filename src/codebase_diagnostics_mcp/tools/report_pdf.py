@@ -464,16 +464,18 @@ def _make_flowables():
     F = _fonts()
 
     class KPICards(Flowable):
-        # 110pt+ keeps a clear gap under the big number. AWS PR #30 used 82pt,
-        # which pinned the caption into the value; do not regress to that.
-        def __init__(self, cards: list[dict[str, str]], height: float = 110):
+        # ~94pt with caption directly under the value. AWS PR #30's 82pt
+        # overlapped; 110pt cleared the overlap but pushed top risks to page 2.
+        # Match AWS PR #31: mid-90s height, caption under value, no empty gap.
+        def __init__(self, cards: list[dict[str, str]], height: float = 94):
             super().__init__()
             self.cards = cards
-            # Enforce a minimum so callers cannot reintroduce the 82pt collision.
-            self.height = max(float(height), 110.0)
+            self.height = height
 
         def wrap(self, aw, ah):
             self.width = aw
+            # Floor so label + value + caption never collide (do not regress to 82).
+            self.height = max(float(self.height), 90.0)
             return aw, self.height
 
         def draw(self):
@@ -494,12 +496,12 @@ def _make_flowables():
                 c.setFont(F["sb"], 6.6)
                 c.drawString(x + 12, h - 30, card["label"].upper(), charSpace=0.6)
                 c.setFillColor(_hex(card.get("value_color", INK)))
-                size = 22
+                size = 21
                 while size > 12 and c.stringWidth(card["value"], F["b"], size) > w - 24:
                     size -= 1
                 c.setFont(F["b"], size)
-                # Number sits in the upper half; caption is pinned near the bottom.
-                value_y = h - 56
+                # Value in the upper-middle band; caption sits directly under it.
+                value_y = h - 52
                 c.drawString(x + 12, value_y, card["value"])
                 c.setFillColor(_hex(MUTED))
                 sub = card.get("sub", "") or ""
@@ -511,17 +513,16 @@ def _make_flowables():
                         break
                     sub_size -= 0.4
                 lines = lines[:3]
+                # Clear gap under the value glyph (ascent ~0.8*size); no bottom-pin.
+                gap_under_value = 9
+                sub_top = value_y - (size * 0.15) - gap_under_value
+                line_step = sub_size + 2.2
+                # Drop trailing caption lines rather than clip or overlap.
+                while lines and (sub_top - (len(lines) - 1) * line_step) < 8:
+                    lines = lines[:-1]
                 c.setFont(F["r"], sub_size)
-                line_gap = sub_size + 2.4
-                # Last caption line sits above the bottom padding; first line
-                # must stay ≥16pt below the value baseline so they never collide.
-                bottom_pad = 12.0
-                first_y = bottom_pad + max(0, len(lines) - 1) * line_gap
-                max_first = value_y - 16.0
-                if first_y > max_first:
-                    first_y = max_first
                 for j, ln in enumerate(lines):
-                    c.drawString(x + 12, first_y - j * line_gap, ln)
+                    c.drawString(x + 12, sub_top - j * line_step, ln)
 
     class SeverityBreakdown(Flowable):
         def __init__(self, counts: dict[str, int], height: float = 44):
@@ -577,7 +578,8 @@ def _make_flowables():
         def __init__(self, title: str, subtitle: str = ""):
             super().__init__()
             self.title, self.subtitle = title, subtitle
-            self.height = 34 if subtitle else 22
+            # Slightly tighter than 34pt so page 1 can hold top risks.
+            self.height = 30 if subtitle else 20
 
         def wrap(self, aw, ah):
             self.width = aw
@@ -587,15 +589,15 @@ def _make_flowables():
             c = self.canv
             top = self.height
             c.setFillColor(_hex(ACCENT))
-            c.rect(0, top - 15, 3, 14, stroke=0, fill=1)
+            c.rect(0, top - 14, 3, 13, stroke=0, fill=1)
             c.setFillColor(_hex(INK))
-            c.setFont(F["b"], 13.5)
-            c.drawString(11, top - 13.5, self.title)
+            c.setFont(F["b"], 12.5)
+            c.drawString(11, top - 12.5, self.title)
             if self.subtitle:
                 c.setFillColor(_hex(MUTED))
-                c.setFont(F["r"], 8.2)
-                for ln in _wrap(self.subtitle, F["r"], 8.2, self.width - 11)[:1]:
-                    c.drawString(11, top - 28, ln)
+                c.setFont(F["r"], 7.8)
+                for ln in _wrap(self.subtitle, F["r"], 7.8, self.width - 11)[:1]:
+                    c.drawString(11, top - 25, ln)
 
     class CTABox(Flowable):
         def __init__(self, link: str, headline: str, height: float = 124):
@@ -1149,10 +1151,11 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     )
 
     story: list[Any] = [NextPageTemplate("inner")]
-    story.append(fl["KPICards"](cards, height=110))
-    story.append(Spacer(1, 10))
-    story.append(fl["GradeVerdict"](grade, str(verdict), height=70))
-    story.append(Spacer(1, 10))
+    # Compact page-1 stack: KPIs → verdict → severity → top 4 risks.
+    story.append(fl["KPICards"](cards, height=94))
+    story.append(Spacer(1, 8))
+    story.append(fl["GradeVerdict"](grade, str(verdict), height=64))
+    story.append(Spacer(1, 8))
 
     # Optional scorecard strip (eight-pillar A–F) — skipped when empty.
     if pillars:
@@ -1162,9 +1165,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Eight-pillar A–F grades when provided by the scorecard module.",
             )
         )
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 3))
         story.append(fl["ScorecardStrip"](pillars))
-        story.append(Spacer(1, 10))
+        story.append(Spacer(1, 8))
 
     story.append(
         fl["SectionTitle"](
@@ -1172,9 +1175,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             "Distribution of codebase health, debt, QA, and delivery findings.",
         )
     )
+    story.append(Spacer(1, 3))
+    story.append(fl["SeverityBreakdown"](counts, height=40))
     story.append(Spacer(1, 4))
-    story.append(fl["SeverityBreakdown"](counts, height=44))
-    story.append(Spacer(1, 6))
     if incomplete:
         notice = incomplete
         if not findings:
@@ -1183,13 +1186,12 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Do not treat this repository as clean."
             )
         story.append(Paragraph(format_untrusted_for_html(notice), body))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 4))
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 4))
     # Untrusted GitHub text is still sanitized via format_untrusted_* helpers;
     # do not print a customer-facing untrusted-data disclaimer in the leadership brief.
-    story.append(Spacer(1, 6))
 
     story.append(
         KeepTogether(
@@ -1198,12 +1200,12 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "Top risks for leadership",
                     "Plain-English risks with business impact. Full technical detail stays in Markdown.",
                 ),
-                Spacer(1, 6),
+                Spacer(1, 4),
                 fl["TopRiskCards"](risks[:4]),
             ]
         )
     )
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 8))
 
     if module_rows:
         story.append(
@@ -1213,12 +1215,12 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                         "Summary by module",
                         "What each diagnostic module surfaced for this repository.",
                     ),
-                    Spacer(1, 4),
+                    Spacer(1, 3),
                     fl["ModuleSummary"](module_rows),
                 ]
             )
         )
-        story.append(Spacer(1, 10))
+        story.append(Spacer(1, 8))
 
     headline = "Need help fixing these gaps?" if findings or crit_high else "Want a deeper codebase review?"
     story.append(
@@ -1228,11 +1230,11 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "Priority actions",
                     "What to ask the team to do first — sequenced by business risk.",
                 ),
-                Spacer(1, 6),
+                Spacer(1, 4),
                 fl["PriorityActions"](actions),
-                Spacer(1, 12),
+                Spacer(1, 10),
                 fl["CTABox"](link, headline),
-                Spacer(1, 6),
+                Spacer(1, 4),
                 Paragraph(
                     "Prepared by OneSeven Tech for leadership sharing. This assessment used "
                     "read-only GitHub access and did not change any repository contents. "

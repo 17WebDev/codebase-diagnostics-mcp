@@ -275,13 +275,26 @@ def test_leadership_titles_and_actions_omit_file_paths() -> None:
 
 
 def test_kpi_cards_default_height_avoids_caption_overlap() -> None:
-    """Regression: 82pt tiles from AWS PR #30 overlapped caption and value."""
+    """Regression: 82pt overlapped; 110pt left page-1 blank. Use ~94pt under-value captions."""
     source = inspect.getsource(report_pdf)
-    assert "height: float = 110" in source
-    assert "height=110" in source
+    assert "height: float = 94" in source
+    assert "height=94" in source
     assert "height=82" not in source
-    # Constructor enforces a floor so callers cannot reintroduce the collision.
-    assert "max(float(height), 110.0)" in source
+    assert "height=110" not in source
+    # Floor in wrap() so callers cannot reintroduce the 82pt collision.
+    assert "max(float(self.height), 90.0)" in source
+
+
+def test_executive_pdf_keeps_top_risks_on_page_one(tmp_path: Path) -> None:
+    """Page 1 should hold KPIs, verdict, severity, and top risks — not blank space."""
+    _seed_findings()
+    out = tmp_path / "page1-risks.pdf"
+    build_pdf(build_report(), "https://www.oneseventech.com/book-a-call", out)
+    pages = PdfReader(str(out)).pages
+    assert len(pages) >= 1
+    page1 = pages[0].extract_text() or ""
+    assert "Top risks for leadership" in page1
+    assert "Severity snapshot" in page1
 
 
 def test_optional_scorecard_slot_renders_only_when_present(tmp_path: Path) -> None:
