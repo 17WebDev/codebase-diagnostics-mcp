@@ -256,6 +256,35 @@
     }
     .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
     .muted { color: var(--muted); }
+    .scorecard-wrap { margin: 0 0 14px; }
+    .scorecard-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .scorecard-overall {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .scorecard-overall .grade-pill {
+      display: inline-flex;
+      align-items: center;
+      margin-left: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--accent-bg);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .scorecard-meta { color: var(--muted); font-size: 12px; }
+    td.why { color: var(--muted); font-size: 12px; }
+    .na { color: var(--muted); font-style: italic; }
   </style>
 </head>
 <body>
@@ -463,20 +492,86 @@
       '<div class="section-label">Findings</div>' + findingsTable(data.findings);
   }
 
+  function scorecardTable(scorecard) {
+    if (!scorecard || typeof scorecard !== "object") return "";
+    var overall = scorecard.overall_score;
+    var grade = scorecard.overall_grade;
+    var head;
+    if (overall == null || grade == null) {
+      head =
+        '<div class="scorecard-head">' +
+          '<div class="scorecard-overall">CodeOps scorecard</div>' +
+          '<div class="scorecard-meta">Overall not assessed</div>' +
+        "</div>";
+    } else {
+      head =
+        '<div class="scorecard-head">' +
+          '<div class="scorecard-overall">Overall ' + esc(overall) + "/100" +
+            '<span class="grade-pill">' + esc(grade) + "</span>" +
+          "</div>" +
+          '<div class="scorecard-meta">' +
+            esc(num(scorecard.assessed_pillar_count)) + "/" +
+            esc(num(scorecard.total_pillar_count)) + " pillars assessed" +
+          "</div>" +
+        "</div>";
+    }
+    var pillars = scorecard.pillars || [];
+    var table = '<table><thead><tr><th>Pillar</th><th>Score</th><th>Grade</th><th>Why</th></tr></thead><tbody>';
+    if (!pillars.length) {
+      table += '<tr><td colspan="4" class="muted">No pillar scores.</td></tr>';
+    }
+    for (var i = 0; i < pillars.length; i++) {
+      var p = pillars[i] || {};
+      var assessed = !!p.assessed && p.score != null;
+      table +=
+        "<tr>" +
+          "<td class='strong'>" + esc(p.name || p.id || "—") + "</td>" +
+          "<td>" + (assessed ? esc(p.score) : '<span class="na">n/a</span>') + "</td>" +
+          "<td>" + (assessed ? badgeGrade(p.grade) : '<span class="na">—</span>') + "</td>" +
+          '<td class="why">' + esc(p.why || p.reason || "—") + "</td>" +
+        "</tr>";
+    }
+    table += "</tbody></table>";
+    return '<div class="scorecard-wrap" id="codeops-scorecard">' +
+      '<div class="section-label">CodeOps eight-pillar scorecard</div>' +
+      head + table +
+      "</div>";
+  }
+
+  function badgeGrade(grade) {
+    var g = String(grade || "—");
+    return '<span class="badge info">' + esc(g) + "</span>";
+  }
+
   function renderReport(data) {
     if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
-    var sev = data.severity_counts || {};
+    var summary = data.summary || {};
+    var scorecard = data.codeops_scorecard || summary.codeops_scorecard ||
+      data.scorecard || summary.scorecard ||
+      ((summary.report && (summary.report.codeops_scorecard || summary.report.scorecard)) || null);
+    if (scorecard && scorecard.codeops && typeof scorecard.codeops === "object") {
+      scorecard = scorecard.codeops;
+    }
+    var sev = data.severity_counts || summary.severity_counts || {};
     var crit = Number(sev.critical || 0);
     var high = Number(sev.high || 0);
     var med = Number(sev.medium || 0);
     var low = Number(sev.low || 0);
     var total = crit + high + med + low + Number(sev.info || 0);
+    var overallBox = "";
+    if (scorecard && scorecard.overall_grade != null) {
+      overallBox = kpiBox("CodeOps grade", esc(scorecard.overall_grade) +
+        '<span class="muted" style="display:block;font-size:11px;font-weight:600;margin-top:4px">' +
+        esc(scorecard.overall_score) + "/100</span>", { accent: true });
+    } else {
+      overallBox = kpiBox("CodeOps grade", "n/a", { accent: true });
+    }
     var boxes =
       '<div class="kpi-grid">' +
-        kpiBox("Total findings", esc(num(total)), { accent: true }) +
+        overallBox +
+        kpiBox("Total findings", esc(num(total))) +
         kpiBox("Critical", esc(num(crit))) +
         kpiBox("High", esc(num(high))) +
-        kpiBox("Medium / Low", esc(num(med + low))) +
       "</div>";
 
     var parts = [];
@@ -516,6 +611,7 @@
     pdfHtml += "</div></div>";
 
     return header("Codebase Diagnostics Report", "Prioritized findings and remediation") +
+      scorecardTable(scorecard) +
       boxes + bar +
       '<div class="section-label">Top prioritized findings</div>' +
       findingsTable(data.findings) +

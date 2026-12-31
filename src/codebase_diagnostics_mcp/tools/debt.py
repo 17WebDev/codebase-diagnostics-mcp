@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 
 from ..models import Severity
+from ..scoring.metrics import complexity_for_file, scan_security_text, summarize_complexity
 from ._common import (
     blob_paths,
     connect_repo,
@@ -34,17 +35,28 @@ def assess_technical_debt(
         source = [p for p in paths if is_source_file(p)]
         findings = []
 
-        # Sample source files for TODO/FIXME density.
+        # Sample source files for TODO/FIXME density, complexity, and security hotspots.
         sample = sorted(source, key=lambda p: -sizes.get(p, 0))[:SAMPLE_LIMIT]
         todo_total = 0
         hot_files: list[tuple[str, int]] = []
+        complexity_samples = []
+        security_secret_hits = 0
+        security_dangerous_hits = 0
+        files_scanned = 0
         for path in sample:
             try:
                 text = client.get_file_content(owner, repo, path, ref=ref or meta.get("default_branch"))
             except Exception:
                 continue
+            files_scanned += 1
             count = count_todos_in_text(text)
             todo_total += count
+            sample_complexity = complexity_for_file(path, text)
+            if sample_complexity is not None:
+                complexity_samples.append(sample_complexity)
+            secrets, dangerous = scan_security_text(path, text)
+            security_secret_hits += secrets
+            security_dangerous_hits += dangerous
             if count:
                 hot_files.append((path, count))
                 findings.append(
@@ -98,20 +110,28 @@ def assess_technical_debt(
                 )
             )
 
-        todo_density = round(todo_total / max(1, len(sample)), 2)
+        todo_density = round(todo_total / max(1, files_scanned or len(sample)), 2)
         maintenance_drag = min(
             100,
             int(todo_density * 8 + len(large_modules) * 2 + (10 if manifests and not lockfiles else 0) + min(30, len(findings))),
         )
         debt_score = maintenance_drag
+        complexity_stats = summarize_complexity(complexity_samples)
+        security_hotspot_hits = security_secret_hits + security_dangerous_hits
 
         summary = {
             "ok": True,
             "full_name": meta.get("full_name") or f"{owner}/{repo}",
-            "files_sampled": len(sample),
+            "files_sampled": files_scanned,
             "todo_fix_count": todo_total,
             "todo_density_per_file": todo_density,
             "complexity_hotspot_count": len(large_modules),
+            "complexity_mean": complexity_stats.mean,
+            "complexity_max": complexity_stats.max,
+            "complexity_method": complexity_stats.method_summary,
+            "security_hotspot_hits": security_hotspot_hits,
+            "security_secret_hits": security_secret_hits,
+            "security_dangerous_hits": security_dangerous_hits,
             "manifest_count": len(manifests),
             "lockfile_count": len(lockfiles),
             "recent_commit_count": len(commits),

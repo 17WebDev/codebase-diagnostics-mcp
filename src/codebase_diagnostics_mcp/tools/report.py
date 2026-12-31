@@ -18,6 +18,7 @@ from typing import Any
 from .. import state
 from ..github_client import is_valid_owner_name, is_valid_repo_name
 from ..models import SEVERITY_ORDER, Finding
+from ..scoring import compute_codeops_scorecard
 from ..untrusted import (
     UNTRUSTED_DATA_INSTRUCTION,
     UNTRUSTED_DATA_NOTICE,
@@ -132,7 +133,62 @@ def _remediation_roadmap(findings: list[Finding], limit: int = 8) -> list[dict[s
     return roadmap
 
 
-def build_report() -> dict[str, Any]:
+def _extras_from_modules() -> dict[str, Any]:
+    """Pull path-flag extras for CodeOps scoring from module summaries when present."""
+    extras: dict[str, Any] = {}
+    diligence = state.RESULTS.get("run_tech_due_diligence")
+    if diligence and isinstance(diligence.summary, dict):
+        for key in ("has_readme", "has_docs_dir", "has_security_md", "has_dependabot"):
+            if key in diligence.summary:
+                extras[key] = diligence.summary[key]
+    return extras
+
+
+def _codeops_pdf_scorecard(codeops: dict[str, Any]) -> dict[str, Any] | None:
+    """Map CodeOps engine output into the executive PDF optional scorecard slot.
+
+    Returns None when no pillars were assessed so the PDF omits the strip
+    (never invents a zeroed scorecard).
+    """
+    if not isinstance(codeops, dict):
+        return None
+    if codeops.get("overall_grade") is None or codeops.get("assessed_pillar_count", 0) <= 0:
+        return None
+    pillars: list[dict[str, Any]] = []
+    for pillar in codeops.get("pillars") or []:
+        if not isinstance(pillar, dict):
+            continue
+        assessed = bool(pillar.get("assessed")) and pillar.get("grade") is not None
+        pillars.append(
+            {
+                "name": pillar.get("name") or pillar.get("id") or "Pillar",
+                "id": pillar.get("id"),
+                "grade": pillar.get("grade") if assessed else "—",
+                "score": pillar.get("score") if assessed else None,
+                "why": pillar.get("why") or pillar.get("reason") or "",
+                "assessed": assessed,
+            }
+        )
+    if not pillars:
+        return None
+    overall = codeops.get("overall_score")
+    grade = codeops.get("overall_grade")
+    return {
+        "overall_grade": grade,
+        "overall_score": overall,
+        "overall_label": f"CodeOps grade {grade}",
+        "overall_blurb": (
+            f"Eight-pillar CodeOps score {overall}/100 ({grade}) across "
+            f"{codeops.get('assessed_pillar_count')}/{codeops.get('total_pillar_count')} "
+            "assessed pillars."
+        ),
+        "pillars": pillars,
+        # Keep the full engine payload for Markdown/HTML/dashboard consumers.
+        "codeops": codeops,
+    }
+
+
+def build_report(*, collect_git: bool = True, local_git_path: str | None = None) -> dict[str, Any]:
     from .report_pdf import _headline_verdict, _priority_actions, _risk_grade, _top_risks
 
     findings = sorted(state.all_findings(), key=lambda f: SEVERITY_ORDER.index(f.severity))
@@ -150,10 +206,18 @@ def build_report() -> dict[str, Any]:
     roadmap = _remediation_roadmap(findings)
     incomplete = bool(all_errors)
     grade = _risk_grade(counts, incomplete=incomplete and not findings)
-    # --- OPTIONAL SCORECARD SLOT ---
-    # Concurrent eight-pillar A–F work may stash scorecard data on session
-    # inventory or a dedicated RESULT. Pass through when present; PDF renders
-    # it only if pillars exist. Do not invent placeholder pillars here.
+
+    # CodeOps eight-pillar scorecard (feeds Markdown/HTML + the PDF optional slot).
+    codeops = compute_codeops_scorecard(
+        state.RESULTS,
+        extras=_extras_from_modules(),
+        collect_git=collect_git,
+        local_git_path=local_git_path,
+    ).to_dict()
+
+    # --- OPTIONAL SCORECARD SLOT (PDF executive brief) ---
+    # Prefer an explicit scorecard already stashed on inventory / a module
+    # summary; otherwise populate from CodeOps when pillars were assessed.
     scorecard = inv.get("scorecard") if isinstance(inv.get("scorecard"), dict) else None
     pillars = inv.get("pillars") if isinstance(inv.get("pillars"), list) else None
     if scorecard is None:
@@ -166,6 +230,8 @@ def build_report() -> dict[str, Any]:
             if isinstance(pl, list) and pl:
                 pillars = pl
                 break
+    if scorecard is None:
+        scorecard = _codeops_pdf_scorecard(codeops)
     if isinstance(scorecard, dict) and scorecard.get("overall_grade"):
         grade = {
             "grade": str(scorecard["overall_grade"]),
@@ -183,6 +249,7 @@ def build_report() -> dict[str, Any]:
         "inventory": inv,
         "tools_run": list(state.RESULTS.keys()),
         "modules": modules,
+        "codeops_scorecard": codeops,
         "severity_counts": counts,
         "findings": finding_dicts,
         "top_gap_categories": [c for c, _ in Counter(f.category for f in findings).most_common(8)],
@@ -248,17 +315,40 @@ def to_markdown(rep: dict[str, Any]) -> str:
     for sev in ("critical", "high", "medium", "low", "info"):
         lines.append(f"- **{sev}**: {counts.get(sev, 0)}")
 
-    # Optional scorecard in Markdown when present.
+    # Optional scorecard in Markdown when present (PDF slot + CodeOps detail).
     scorecard = rep.get("scorecard") if isinstance(rep.get("scorecard"), dict) else None
+    codeops = rep.get("codeops_scorecard") if isinstance(rep.get("codeops_scorecard"), dict) else None
     pillars = (scorecard or {}).get("pillars") if scorecard else rep.get("pillars")
     if isinstance(pillars, list) and pillars:
         lines.extend(["", "## Engineering scorecard", ""])
+        if scorecard and scorecard.get("overall_grade") is not None:
+            lines.append(
+                f"**Overall: {escape_for_markdown(scorecard.get('overall_score'))}/100 "
+                f"({escape_for_markdown(scorecard.get('overall_grade'))})**"
+            )
+            lines.append("")
+        lines.extend(
+            [
+                "| Pillar | Score | Grade | Why |",
+                "|---|---:|:---:|---|",
+            ]
+        )
         for p in pillars[:8]:
             if not isinstance(p, dict):
                 continue
             name = escape_for_markdown(format_untrusted_plain(p.get("name") or p.get("pillar") or ""))
-            g = escape_for_markdown(p.get("grade") or p.get("score") or "?")
-            lines.append(f"- **{name}**: {g}")
+            g = escape_for_markdown(p.get("grade") or "—")
+            score_val = p.get("score")
+            score_cell = escape_for_markdown(score_val) if score_val is not None else "n/a"
+            why = escape_for_markdown(p.get("why") or "")
+            lines.append(f"| {name} | {score_cell} | {g} | {why} |")
+    elif isinstance(codeops, dict) and codeops.get("overall_grade") is not None:
+        # Fallback detail table if scorecard slot was empty but CodeOps ran.
+        lines.extend(["", "## CodeOps Scorecard", ""])
+        lines.append(
+            f"**Overall: {escape_for_markdown(codeops.get('overall_score'))}/100 "
+            f"({escape_for_markdown(codeops.get('overall_grade'))})**"
+        )
 
     lines.extend(["", "## Modules", ""])
     for key, label_m in MODULE_LABELS.items():
@@ -362,6 +452,37 @@ def to_html(rep: dict[str, Any]) -> str:
     cta = rep.get("cta") or {}
     grade = esc(rep.get("overall_grade") or "?")
     verdict = esc(rep.get("verdict") or "")
+    scorecard = rep.get("scorecard") if isinstance(rep.get("scorecard"), dict) else None
+    pillars = (scorecard or {}).get("pillars") if scorecard else rep.get("pillars")
+    scorecard_rows = []
+    if isinstance(pillars, list):
+        for p in pillars[:8]:
+            if not isinstance(p, dict):
+                continue
+            score_cell = esc(p.get("score")) if p.get("score") is not None else "n/a"
+            scorecard_rows.append(
+                "<tr>"
+                f"<td>{esc(p.get('name') or p.get('pillar') or '')}</td>"
+                f"<td>{score_cell}</td>"
+                f"<td><strong>{esc(p.get('grade') or '—')}</strong></td>"
+                f"<td>{esc(p.get('why') or '')}</td>"
+                "</tr>"
+            )
+    scorecard_html = ""
+    if scorecard_rows:
+        overall_line = ""
+        if scorecard and scorecard.get("overall_grade") is not None:
+            overall_line = (
+                f"<p><strong>Overall: {esc(scorecard.get('overall_score'))}/100 "
+                f"({esc(scorecard.get('overall_grade'))})</strong></p>"
+            )
+        scorecard_html = (
+            "<section class='scorecard' id='codeops-scorecard'>"
+            "<h2>Engineering scorecard</h2>"
+            f"{overall_line}"
+            "<table><thead><tr><th>Pillar</th><th>Score</th><th>Grade</th><th>Why</th></tr></thead>"
+            f"<tbody>{''.join(scorecard_rows)}</tbody></table></section>"
+        )
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>Codebase Risk &amp; Delivery Executive Brief</title>
@@ -381,6 +502,7 @@ th,td{{border-bottom:1px solid #E5E7EB;padding:.55rem;text-align:left;vertical-a
 th{{background:#141414;color:#fff}}
 a.cta{{display:inline-block;margin-top:1.5rem;background:#6C80FC;color:#fff;padding:.8rem 1.2rem;
   text-decoration:none;border-radius:999px}}
+.scorecard{{background:#F7F8FA;border:1px solid #E5E7EB;padding:1rem 1.25rem;margin:0 0 1.5rem;border-radius:8px}}
 </style></head><body>
 <header>
   <p style="color:#B7BEE7;letter-spacing:.08em;font-size:.75rem">CODEBASE DIAGNOSTICS · EXECUTIVE BRIEF</p>
@@ -391,6 +513,7 @@ a.cta{{display:inline-block;margin-top:1.5rem;background:#6C80FC;color:#fff;padd
 </header>
 <main>
   <p><span class="grade">{grade}</span><strong>{verdict}</strong></p>
+  {scorecard_html}
   <h2>Severity Overview</h2>
   <div class="sev-grid">{sev_html}</div>
   <h2>Module Summaries</h2>
@@ -557,6 +680,7 @@ def generate_executive_report(
             "severity_counts": rep.get("severity_counts"),
             "overall_grade": rep.get("overall_grade"),
             "verdict": rep.get("verdict"),
+            "codeops_scorecard": rep.get("codeops_scorecard"),
             "tools_run": rep.get("tools_run"),
             "findings_count": len(rep.get("findings") or []),
             "report": rep,

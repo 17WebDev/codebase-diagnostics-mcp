@@ -846,7 +846,11 @@ def _make_flowables():
                 y -= self.ROW_H
 
     class ScorecardStrip(Flowable):
-        """Optional eight-pillar A–F strip — only drawn when pillar data exists."""
+        """Optional eight-pillar A–F strip — only drawn when pillar data exists.
+
+        Kept compact (~40pt) so KPIs, verdict, severity, scorecard, and top risks
+        can still share page 1 of the executive brief.
+        """
 
         def __init__(self, pillars: list[dict[str, Any]]):
             super().__init__()
@@ -854,7 +858,7 @@ def _make_flowables():
 
         def wrap(self, aw, ah):
             self.width = aw
-            self.height = 52 if self.pillars else 0
+            self.height = 40 if self.pillars else 0
             return aw, self.height
 
         def draw(self):
@@ -862,7 +866,7 @@ def _make_flowables():
                 return
             c = self.canv
             n = len(self.pillars)
-            gap = 6
+            gap = 4
             w = (self.width - gap * (n - 1)) / n
             for i, p in enumerate(self.pillars):
                 x = i * (w + gap)
@@ -871,14 +875,25 @@ def _make_flowables():
                 c.setFillColor(_hex(SURFACE))
                 c.setStrokeColor(_hex(LINE))
                 c.setLineWidth(0.5)
-                c.roundRect(x, 0, w, 48, 6, stroke=1, fill=1)
+                c.roundRect(x, 0, w, 38, 5, stroke=1, fill=1)
                 c.setFillColor(_hex(ACCENT_DARK))
-                c.setFont(F["b"], 14)
-                c.drawCentredString(x + w / 2, 22, grade[:2])
+                c.setFont(F["b"], 12)
+                c.drawCentredString(x + w / 2, 16, grade[:2])
                 c.setFillColor(_hex(MUTED))
-                c.setFont(F["r"], 5.8)
-                label = name if len(name) <= 14 else name[:12] + "…"
-                c.drawCentredString(x + w / 2, 8, label)
+                c.setFont(F["r"], 5.2)
+                # Prefer short labels so eight pillars fit on one row.
+                short = {
+                    "Maintainability": "Maintain",
+                    "Scalability": "Scale",
+                    "Readability": "Read",
+                    "Documentation": "Docs",
+                    "Technical Debt": "Debt",
+                    "Complexity": "Complex",
+                    "Security Hotspots": "Security",
+                    "Delivery & Code Activity": "Delivery",
+                }.get(name, name)
+                label = short if len(short) <= 10 else short[:9] + "…"
+                c.drawCentredString(x + w / 2, 5, label)
 
     return {
         "KPICards": KPICards,
@@ -1217,23 +1232,29 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
     )
 
     story: list[Any] = [NextPageTemplate("inner")]
-    # Compact page-1 stack: KPIs → verdict → severity → top 4 risks.
-    story.append(fl["KPICards"](cards, height=94))
-    story.append(Spacer(1, 8))
-    story.append(fl["GradeVerdict"](grade, str(verdict), height=64))
-    story.append(Spacer(1, 8))
+    # Compact page-1 stack: KPIs → verdict → [scorecard] → severity → top risks.
+    # When the optional eight-pillar strip is present, tighten the stack so
+    # top risks still land on page 1 with the scorecard.
+    tight = bool(pillars)
+    if tight:
+        story.append(fl["KPICards"](cards, height=90))
+    else:
+        story.append(fl["KPICards"](cards, height=94))
+    story.append(Spacer(1, 4 if tight else 8))
+    story.append(fl["GradeVerdict"](grade, str(verdict), height=54 if tight else 64))
+    story.append(Spacer(1, 4 if tight else 8))
 
     # Optional scorecard strip (eight-pillar A–F) — skipped when empty.
     if pillars:
         story.append(
             fl["SectionTitle"](
                 "Engineering scorecard",
-                "Eight-pillar A–F grades when provided by the scorecard module.",
+                "CodeOps eight-pillar A–F grades.",
             )
         )
-        story.append(Spacer(1, 3))
+        story.append(Spacer(1, 2))
         story.append(fl["ScorecardStrip"](pillars))
-        story.append(Spacer(1, 8))
+        story.append(Spacer(1, 3))
 
     story.append(
         fl["SectionTitle"](
@@ -1241,9 +1262,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             "Distribution of codebase health, debt, QA, and delivery findings.",
         )
     )
-    story.append(Spacer(1, 3))
-    story.append(fl["SeverityBreakdown"](counts, height=40))
-    story.append(Spacer(1, 4))
+    story.append(Spacer(1, 2 if tight else 3))
+    story.append(fl["SeverityBreakdown"](counts, height=34 if tight else 40))
+    story.append(Spacer(1, 2 if tight else 4))
     if incomplete:
         notice = incomplete
         if not findings:
@@ -1252,13 +1273,14 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                 "Do not treat this repository as clean."
             )
         story.append(Paragraph(format_untrusted_for_html(notice), body))
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 3 if tight else 4))
     elif not findings:
         story.append(Paragraph("The read-only scan identified no findings.", body))
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 3 if tight else 4))
     # Untrusted GitHub text is still sanitized via format_untrusted_* helpers;
     # do not print a customer-facing untrusted-data disclaimer in the leadership brief.
 
+    top_n = 3 if tight else 4
     story.append(
         KeepTogether(
             [
@@ -1266,8 +1288,8 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
                     "Top risks for leadership",
                     "Plain-English risks with business impact. Full technical detail stays in Markdown.",
                 ),
-                Spacer(1, 4),
-                fl["TopRiskCards"](risks[:4]),
+                Spacer(1, 2 if tight else 4),
+                fl["TopRiskCards"](risks[:top_n]),
             ]
         )
     )

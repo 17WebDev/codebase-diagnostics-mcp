@@ -475,15 +475,29 @@ def test_cta_flows_below_fifth_priority_action_without_overlap(tmp_path: Path) -
 
 
 def test_optional_scorecard_slot_renders_only_when_present(tmp_path: Path) -> None:
-    _seed_findings()
-    rep = build_report()
-    assert _scorecard_pillars(rep) == []
-    # Without pillars, PDF still builds and omits scorecard section title noise is fine.
+    # Empty session: CodeOps has nothing to assess → PDF omits the strip.
+    state.INVENTORY.clear()
+    state.RESULTS.clear()
+    empty = build_report(collect_git=False)
+    assert _scorecard_pillars(empty) == []
     out = tmp_path / "no-scorecard.pdf"
-    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
+    build_pdf(empty, "https://www.oneseventech.com/book-a-call", out)
     text = "\n".join((p.extract_text() or "") for p in PdfReader(str(out)).pages)
     assert "Engineering scorecard" not in text
 
+    # Seeded modules feed CodeOps → optional slot is populated automatically.
+    _seed_findings()
+    rep = build_report(collect_git=False)
+    pillars = _scorecard_pillars(rep)
+    assert pillars, "expected CodeOps pillars in the PDF scorecard slot"
+    assert rep.get("scorecard", {}).get("overall_grade")
+    out_auto = tmp_path / "auto-scorecard.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out_auto)
+    text_auto = "\n".join((p.extract_text() or "") for p in PdfReader(str(out_auto)).pages)
+    assert "Engineering scorecard" in text_auto
+    assert any(p.get("name") for p in pillars)
+
+    # Explicit override still wins for concurrent/manual scorecards.
     rep_with = dict(rep)
     rep_with["scorecard"] = {
         "overall_grade": "C",
