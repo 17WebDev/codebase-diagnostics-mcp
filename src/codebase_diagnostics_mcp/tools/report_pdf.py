@@ -813,18 +813,24 @@ def _make_flowables():
     class ModuleSummary(Flowable):
         """Compact module roll-up for leadership (name + findings + key signal)."""
 
+        ROW_H = 16.0
+        TOP_PAD = 12.0
+        BOTTOM_PAD = 4.0
+
         def __init__(self, modules: list[dict[str, str]]):
             super().__init__()
-            self.modules = modules
+            self.modules = list(modules or [])
 
         def wrap(self, aw, ah):
             self.width = aw
-            self.height = max(18.0, len(self.modules) * 16.0 + 4.0)
+            # Match draw(): top pad + one row per module + bottom pad.
+            n = max(1, len(self.modules))
+            self.height = self.TOP_PAD + n * self.ROW_H + self.BOTTOM_PAD
             return aw, self.height
 
         def draw(self):
             c = self.canv
-            y = self.height - 12
+            y = self.height - self.TOP_PAD
             if not self.modules:
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.5)
@@ -837,7 +843,7 @@ def _make_flowables():
                 c.setFillColor(_hex(MUTED))
                 c.setFont(F["r"], 8.0)
                 c.drawRightString(self.width, y, mod.get("detail", ""))
-                y -= 16
+                y -= self.ROW_H
 
     class ScorecardStrip(Flowable):
         """Optional eight-pillar A–F strip — only drawn when pillar data exists."""
@@ -1037,14 +1043,22 @@ def _leadership_module_signal(key: str, value: Any) -> str:
 
 
 def _module_rows(rep: dict[str, Any]) -> list[dict[str, str]]:
+    """One summary row per module that actually ran (tools_run), not a subset."""
     from .report import MODULE_LABELS
 
-    rows: list[dict[str, str]] = []
     modules = rep.get("modules") or {}
-    for key, label in MODULE_LABELS.items():
-        mod = modules.get(key)
-        if not mod:
-            continue
+    tools_run = [str(t) for t in (rep.get("tools_run") or []) if t]
+    if not tools_run:
+        tools_run = [str(k) for k in modules.keys()]
+    tools_set = set(tools_run)
+    # Known tools first (stable MODULE_LABELS order), then any extras in tools_run.
+    ordered: list[str] = [key for key in MODULE_LABELS if key in tools_set]
+    ordered.extend(key for key in tools_run if key not in MODULE_LABELS)
+
+    rows: list[dict[str, str]] = []
+    for key in ordered:
+        mod = modules.get(key) or {}
+        label = MODULE_LABELS.get(key) or key.replace("_", " ").strip().title()
         summary = mod.get("summary") or {}
         signal = None
         for sk in (
@@ -1071,8 +1085,8 @@ def _module_rows(rep: dict[str, Any]) -> list[dict[str, str]]:
         detail = f"{n} {finding_word}"
         if signal:
             detail = f"{detail}  ·  {signal}"
-        rows.append({"label": label, "detail": detail})
-    return rows[:8]
+        rows.append({"label": label, "detail": detail, "tool": key})
+    return rows
 
 
 def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:

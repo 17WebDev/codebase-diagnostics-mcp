@@ -128,6 +128,22 @@ def _seed_findings() -> None:
             ],
         )
     )
+    state.save_result(
+        ToolResult(
+            tool="assess_technical_debt",
+            summary={"debt_score": 58, "ok": True},
+            findings=[
+                Finding(
+                    id="t1",
+                    tool="assess_technical_debt",
+                    category="outdated_dependencies",
+                    severity=Severity.MEDIUM,
+                    title="Dependency manifests without lockfiles",
+                    recommendation="Commit lockfiles and enable Dependabot security updates.",
+                ),
+            ],
+        )
+    )
 
 
 def test_default_local_report_dir_prefers_downloads(tmp_path: Path) -> None:
@@ -332,11 +348,22 @@ def test_module_rows_use_leadership_score_copy_and_pluralization() -> None:
     assert _leadership_module_signal("health_score", 42) == "Health score 42/100"
     assert _leadership_module_signal("qa_maturity_score", 35) == "QA maturity 35/100"
     assert _leadership_module_signal("debt_score", 58) == "Debt score 58/100"
+    tools = [
+        "audit_codebase_health",
+        "assess_technical_debt",
+        "assess_qa_testing_maturity",
+        "measure_dora_velocity",
+    ]
     rep = {
+        "tools_run": tools,
         "modules": {
             "audit_codebase_health": {
                 "summary": {"health_score": 42, "ok": True},
                 "findings_count": 2,
+            },
+            "assess_technical_debt": {
+                "summary": {"debt_score": 58, "ok": True},
+                "findings_count": 1,
             },
             "assess_qa_testing_maturity": {
                 "summary": {"qa_maturity_score": 35, "ok": True},
@@ -346,14 +373,39 @@ def test_module_rows_use_leadership_score_copy_and_pluralization() -> None:
                 "summary": {"ok": True},
                 "findings_count": 1,
             },
-        }
+        },
     }
-    rows = {r["label"]: r["detail"] for r in _module_rows(rep)}
-    assert any("Health score 42/100" in d for d in rows.values())
-    assert any("QA maturity 35/100" in d for d in rows.values())
-    assert any(d.startswith("1 finding") for d in rows.values())
-    assert all("1 findings" not in d for d in rows.values())
-    assert all("=" not in d for d in rows.values())
+    rows = _module_rows(rep)
+    by_label = {r["label"]: r["detail"] for r in rows}
+    assert any("Health score 42/100" in d for d in by_label.values())
+    assert any("QA maturity 35/100" in d for d in by_label.values())
+    assert any("Debt score 58/100" in d for d in by_label.values())
+    assert "Technical Debt Assessment" in by_label
+    assert any(d.startswith("1 finding") for d in by_label.values())
+    assert all("1 findings" not in d for d in by_label.values())
+    assert all("=" not in d for d in by_label.values())
+
+
+def test_module_summary_rows_equal_modules_run() -> None:
+    """Every tools_run entry must appear in the Summary by module section."""
+    _seed_findings()
+    rep = build_report()
+    tools = list(rep.get("tools_run") or [])
+    assert "assess_technical_debt" in tools
+    assert len(tools) >= 4
+    rows = _module_rows(rep)
+    assert len(rows) == len(tools)
+    assert {r["tool"] for r in rows} == set(tools)
+    labels = [r["label"] for r in rows]
+    assert "Technical Debt Assessment" in labels
+    # Height must cover every drawn row (same class of bug as PriorityActions).
+    fl = _make_flowables()
+    summary = fl["ModuleSummary"](rows)
+    _w, h = summary.wrap(CONTENT_W, 1000)
+    y = h - summary.TOP_PAD
+    for _ in summary.modules:
+        y -= summary.ROW_H
+    assert y >= 0, f"ModuleSummary draws past wrap height (y={y}, h={h}, n={len(rows)})"
 
 
 def test_priority_actions_wrap_height_covers_draw_for_five_items() -> None:
