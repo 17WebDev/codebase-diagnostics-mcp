@@ -30,6 +30,13 @@ class Finding(BaseModel):
     resource: str | None = None
     path: str | None = None
     recommendation: str = ""
+    # Actionable remediation (server-owned; tool never executes fixes)
+    why_it_matters: str = ""
+    fix_steps: list[str] = Field(default_factory=list)
+    fix_commands: list[str] = Field(default_factory=list)
+    docs_url: str | None = None
+    effort: str = ""
+    get_help: str = ""
 
 
 class ToolResult(BaseModel):

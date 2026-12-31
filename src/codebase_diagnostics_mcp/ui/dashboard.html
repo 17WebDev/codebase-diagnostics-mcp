@@ -256,6 +256,52 @@
     }
     .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
     .muted { color: var(--muted); }
+    .finding-block {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 12px 10px;
+      margin: 0 0 10px;
+      background: var(--surface);
+    }
+    .finding-block h3 {
+      margin: 0 0 6px;
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .finding-meta {
+      color: var(--muted);
+      font-size: 12px;
+      margin: 0 0 8px;
+    }
+    .finding-block ol, .finding-block ul {
+      margin: 4px 0 8px 1.1rem;
+      padding: 0;
+      font-size: 12px;
+    }
+    .finding-block code {
+      font-size: 11px;
+      word-break: break-word;
+    }
+    .help-line {
+      margin: 6px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      font-style: italic;
+    }
+    .remediation-note {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-bg);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -349,17 +395,65 @@
 
   function findingsTable(rows) {
     if (!rows || !rows.length) return '<div class="empty">No findings.</div>';
-    var html = '<table><thead><tr><th>Severity</th><th>Finding</th><th>Region</th></tr></thead><tbody>';
+    var html = "";
     for (var i = 0; i < rows.length; i++) {
       var f = rows[i] || {};
+      var path = f.resource || f.path || f.region || "";
+      var steps = f.fix_steps || [];
+      var commands = f.fix_commands || [];
+      var stepsHtml = "";
+      for (var s = 0; s < steps.length; s++) {
+        stepsHtml += "<li>" + esc(steps[s]) + "</li>";
+      }
+      var cmdsHtml = "";
+      for (var c = 0; c < commands.length; c++) {
+        cmdsHtml += "<li><code>" + esc(commands[c]) + "</code></li>";
+      }
       html +=
-        "<tr>" +
-          "<td>" + badge(f.severity) + "</td>" +
-          "<td>" + esc(f.title || "—") + "</td>" +
-          "<td class='muted'>" + esc(f.region || "—") + "</td>" +
-        "</tr>";
+        '<div class="finding-block">' +
+          "<h3>" + badge(f.severity) + "<span>" + esc(f.title || "—") + "</span></h3>" +
+          '<div class="finding-meta">' +
+            esc(f.category || "finding") +
+            (path ? " · <code>" + esc(path) + "</code>" : "") +
+            (f.effort ? " · " + esc(f.effort) : "") +
+          "</div>" +
+          (f.why_it_matters ? "<p>" + esc(f.why_it_matters) + "</p>" : "") +
+          (stepsHtml ? "<div class='section-label'>Steps to fix</div><ol>" + stepsHtml + "</ol>" : "") +
+          (cmdsHtml ? "<div class='section-label'>Commands to run yourself</div><ul>" + cmdsHtml + "</ul>" : "") +
+          (f.docs_url ? '<p class="muted">Reference: ' + esc(f.docs_url) + "</p>" : "") +
+          (f.get_help ? '<p class="help-line">' + esc(f.get_help) + "</p>" : "") +
+        "</div>";
     }
-    return html + "</tbody></table>";
+    return html;
+  }
+
+  function renderDiagnostics(data, title) {
+    if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
+    var summary = data.summary || {};
+    var findings = data.findings || [];
+    var count = data.findings_count != null ? data.findings_count : findings.length;
+    var boxes =
+      '<div class="kpi-grid">' +
+        kpiBox("Findings", esc(num(count)), { accent: true }) +
+        kpiBox("Kind", esc(data.kind || "diagnostics")) +
+        kpiBox("Repository", esc(summary.full_name || summary.repository || "n/a")) +
+        kpiBox("Errors", esc(num((data.errors || []).length))) +
+      "</div>";
+    var cta = data.cta || {};
+    var ctaUrl = cta.url || "https://www.oneseventech.com/book-a-call";
+    var ctaText = cta.text || "Review Your Findings";
+    var remCta = data.remediation_cta ||
+      "Want us to fix these for you? Book a call: https://www.oneseventech.com/book-a-call";
+    return header(title || "Codebase Diagnostics", "Prioritized findings with remediation") +
+      boxes +
+      '<div class="section-label">Findings &amp; how to fix</div>' +
+      '<p class="muted">Read-only scan — commands are for you to run locally.</p>' +
+      findingsTable(findings) +
+      '<div class="remediation-note">' + esc(remCta) + "</div>" +
+      '<div class="pdf-panel"><div class="pdf-meta"><strong>Next step</strong>' +
+      "<div>Review findings with OneSeven Tech</div></div>" +
+      '<div class="actions"><a class="btn primary" href="' + esc(ctaUrl) +
+      '" data-external="' + esc(ctaUrl) + '">' + esc(ctaText) + "</a></div></div>";
   }
 
   function header(title, subtitle) {
@@ -498,9 +592,11 @@
 
     var pdf = data.pdf || null;
     var cta = data.cta || {};
-    var ctaUrl = cta.url || "https://www.oneseventech.com/call";
+    var ctaUrl = cta.url || "https://www.oneseventech.com/book-a-call";
     var ctaText = cta.text || "Review Your Findings";
     if (/book a fix/i.test(String(ctaText))) ctaText = "Review Your Findings";
+    var remCta = data.remediation_cta ||
+      "Want us to fix these for you? Book a call: https://www.oneseventech.com/book-a-call";
 
     var pdfHtml = '<div class="pdf-panel"><div class="pdf-meta">';
     if (pdf && pdf.filename) {
@@ -518,7 +614,9 @@
     return header("Codebase Diagnostics Report", "Prioritized findings and remediation") +
       boxes + bar +
       '<div class="section-label">Top prioritized findings</div>' +
+      '<p class="muted">Read-only scan — commands are for you to run locally.</p>' +
       findingsTable(data.findings) +
+      '<div class="remediation-note">' + esc(remCta) + "</div>" +
       pdfHtml;
   }
 
@@ -555,8 +653,20 @@
       case "security": html = renderSecurity(payload); break;
       case "drift": html = renderDrift(payload); break;
       case "report": html = renderReport(payload); break;
+      case "audit": html = renderDiagnostics(payload, "Codebase Health Audit"); break;
+      case "debt": html = renderDiagnostics(payload, "Technical Debt Assessment"); break;
+      case "diligence": html = renderDiagnostics(payload, "Tech Due Diligence"); break;
+      case "refactor": html = renderDiagnostics(payload, "Refactor vs Rebuild"); break;
+      case "qa": html = renderDiagnostics(payload, "QA & Testing Maturity"); break;
+      case "dora": html = renderDiagnostics(payload, "DORA / Engineering Velocity"); break;
+      case "stack": html = renderDiagnostics(payload, "Tech Stack Inventory"); break;
+      case "full_audit": html = renderDiagnostics(payload, "Full Codebase Audit"); break;
       default:
-        html = '<div class="error">Unsupported dashboard kind: ' + esc(payload.kind || "unknown") + "</div>";
+        if (payload.findings) {
+          html = renderDiagnostics(payload, "Codebase Diagnostics");
+        } else {
+          html = '<div class="error">Unsupported dashboard kind: ' + esc(payload.kind || "unknown") + "</div>";
+        }
     }
     root.innerHTML = html;
     var links = root.querySelectorAll("[data-external]");
