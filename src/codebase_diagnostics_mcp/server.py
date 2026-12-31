@@ -74,7 +74,8 @@ from .ui import DASHBOARD_MIME, DASHBOARD_URI, load_dashboard_html
 logger = logging.getLogger(__name__)
 
 # Human-readable titles for Claude Connectors / OpenAI Plugin directories (tool.title
-# and annotations.title). Keep readOnlyHint on every tool — all GitHub API calls are describe/list/get.
+# and annotations.title). Audit tools that only call GitHub describe/list/get stay
+# readOnlyHint=True; generate_executive_report is the exception (PDF store + link).
 TOOL_TITLES: dict[str, str] = {
     "audit_codebase_health": "Codebase Audit & Legacy Review",
     "assess_technical_debt": "Technical Debt Assessment",
@@ -98,6 +99,47 @@ TOOL_KINDS: dict[str, str] = {
     "run_full_codebase_audit": "full_audit",
     "generate_executive_report": "report",
 }
+
+# OpenAI / MCP Apps submission: every tool must declare all four hints explicitly.
+# The eight audit tools never mutate GitHub (readOnlyHint=True, destructiveHint=False)
+# and are safe to retry (idempotentHint=True). openWorldHint is True because they
+# call the external GitHub API.
+#
+# generate_executive_report is not read-only: it stores a PDF and creates a
+# /reports/<token>.pdf download link (user-visible side effect, open-world).
+# Writes are non-destructive. Calls are not idempotent — each run can create a
+# new report artifact / download token.
+_GITHUB_OPEN_WORLD_TOOLS = frozenset(
+    {
+        "audit_codebase_health",
+        "assess_technical_debt",
+        "run_tech_due_diligence",
+        "assess_refactor_vs_rebuild",
+        "assess_qa_testing_maturity",
+        "measure_dora_velocity",
+        "inventory_tech_stack",
+        "run_full_codebase_audit",
+    }
+)
+
+
+def tool_annotations_for(name: str, title: str) -> ToolAnnotations:
+    """Build explicit ToolAnnotations for OpenAI Apps / MCP directory checks."""
+    if name == "generate_executive_report":
+        return ToolAnnotations(
+            title=title,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        )
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=name in _GITHUB_OPEN_WORLD_TOOLS,
+    )
 
 TOOL_UI_META: dict[str, Any] = {
     "ui": {"resourceUri": DASHBOARD_URI},
@@ -310,12 +352,7 @@ for _fn in (
         _fn.__doc__ = f"{_doc}\n\n{UNTRUSTED_DATA_INSTRUCTION}".strip()
     mcp.tool(
         title=_title,
-        annotations=ToolAnnotations(
-            title=_title,
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-        ),
+        annotations=tool_annotations_for(_fn.__name__, _title),
         meta=TOOL_UI_META,
         structured_output=False,
     )(_bind_session(_fn))
@@ -1218,6 +1255,9 @@ def streamable_http_app():
 def _run_http_server(*, host: str, port: int) -> None:
     """Run the hosted Streamable HTTP server (Render / Docker path)."""
     os.environ["MCP_REMOTE_MODE"] = "1"
+    # Fail closed before binding: signed DCR client_ids + access tokens need a
+    # stable secret across Render deploys (see oauth.ensure_oauth_signing_configured).
+    oauth.ensure_oauth_signing_configured()
     # Re-resolve after setting remote mode: FastMCP was constructed at import
     # time (often before CLI flags), and session manager reads this once.
     mcp.settings.transport_security = transport_security_settings()

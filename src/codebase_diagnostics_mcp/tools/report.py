@@ -618,6 +618,10 @@ def generate_executive_report(
 ) -> dict:
     """Generate a shareable executive brief (PDF + Markdown) from session results.
 
+    Side effects: saves a report file (PDF/Markdown/HTML locally, or a short-lived
+    hosted ``/reports/<token>.pdf`` download in remote mode). Not read-only or
+    idempotent — each call can create a new artifact.
+
     Runs a full audit first when the session is empty and ``owner``/``repo`` are
     provided. Default ``format`` is ``pdf`` (leadership brief). Markdown and HTML
     remain available. The PDF is saved under
