@@ -186,15 +186,17 @@ def test_fixture_repo_end_to_end_scorecard(mock_github):
 
     md = to_markdown(rep)
     html = to_html(rep)
-    assert "## CodeOps Scorecard" in md
+    assert "## Engineering scorecard" in md
     assert "Maintainability" in md
+    assert rep.get("scorecard", {}).get("overall_grade") == scorecard["overall_grade"]
     assert "codeops-scorecard" in html
-    assert "CodeOps Scorecard" in html
+    assert "Engineering scorecard" in html
 
     result = generate_executive_report(format="markdown")
     summary = result["summary"]
     assert summary["codeops_scorecard"]["overall_grade"] in {"A", "B", "C", "D", "F"}
-    assert "CodeOps Scorecard" in summary["markdown"]
+    assert "Engineering scorecard" in summary["markdown"]
+    assert summary.get("scorecard", {}).get("pillars")
 
 
 def test_historical_calibration_metadata_present():

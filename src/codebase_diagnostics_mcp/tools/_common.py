@@ -245,6 +245,23 @@ _PASS_THROUGH_KEYS = frozenset(
         "has_docs_dir",
         "has_security_md",
         "has_dependabot",
+        # Executive PDF brief delivery fields
+        "pdf",
+        "pdf_error",
+        "files",
+        "output_dir",
+        "output_error",
+        "delivery",
+        "overall_grade",
+        "overall_label",
+        "overall_color",
+        "overall_blurb",
+        "verdict",
+        "top_risks",
+        "priority_actions",
+        "scorecard",
+        "pillars",
+        "book_a_fix_url",
     }
 )
 

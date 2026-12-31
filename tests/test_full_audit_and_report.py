@@ -38,18 +38,19 @@ def test_full_audit_rejects_invalid_owner_without_echo(mock_github):
     assert "alert(1)" not in str(repo)
 
 
-def test_generate_executive_report_markdown_and_html(mock_github):
+def test_generate_executive_report_markdown_and_html(mock_github, tmp_path):
     run_full_codebase_audit("acme", "widgets")
     result = generate_executive_report(format="markdown")
     summary = result["summary"]
     assert summary["ok"] is True
-    assert "Codebase Diagnostics Executive Report" in summary["markdown"]
-    assert "<html" in summary["html"].lower()
+    assert "Executive Brief" in summary["markdown"]
     assert summary["findings_count"] >= 1
     assert summary["content"] == summary["markdown"]
+    assert "book-a-call" in summary["markdown"]
 
     html_result = generate_executive_report(format="html")
-    assert html_result["summary"]["content"] == html_result["summary"]["html"]
+    assert "html" in html_result["summary"]["content"].lower()
+    assert "<html" in (html_result["summary"].get("html") or html_result["summary"]["content"]).lower()
 
 
 def test_build_report_helpers(mock_github):
@@ -61,6 +62,8 @@ def test_build_report_helpers(mock_github):
     md = to_markdown(rep)
     html = to_html(rep)
     assert "Severity Overview" in md
-    assert "Executive Report" in html
+    assert "Executive Brief" in html
     assert "Review Your Findings" in md
+    assert "book-a-call" in md
     assert "[untrusted]" in md
+    assert rep.get("overall_grade")

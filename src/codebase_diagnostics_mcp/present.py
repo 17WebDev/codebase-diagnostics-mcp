@@ -16,7 +16,7 @@ from .untrusted import (
 
 _MAX_FINDINGS = 50
 
-REVIEW_FINDINGS_URL = "https://www.oneseventech.com/call"
+REVIEW_FINDINGS_URL = "https://www.oneseventech.com/book-a-call"
 REVIEW_FINDINGS_TEXT = "Review Your Findings"
 
 RESULT_META = {
@@ -180,6 +180,13 @@ def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
             scorecard = summary_obj["report"].get("codeops_scorecard")
         if scorecard is not None:
             structured["codeops_scorecard"] = scorecard
+        pdf_scorecard = summary_obj.get("scorecard")
+        if pdf_scorecard is None and isinstance(summary_obj.get("report"), dict):
+            pdf_scorecard = summary_obj["report"].get("scorecard")
+        if pdf_scorecard is not None:
+            structured["scorecard"] = pdf_scorecard
+        if summary_obj.get("overall_grade") is not None:
+            structured["overall_grade"] = summary_obj.get("overall_grade")
         nested_findings = summary_obj.get("findings")
         if not findings and isinstance(nested_findings, list):
             structured["findings"] = _cap_findings(nested_findings)

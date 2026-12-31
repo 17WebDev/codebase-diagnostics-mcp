@@ -547,7 +547,11 @@
     if (data.error) return '<div class="error">' + esc(data.error) + "</div>";
     var summary = data.summary || {};
     var scorecard = data.codeops_scorecard || summary.codeops_scorecard ||
-      ((summary.report && summary.report.codeops_scorecard) || null);
+      data.scorecard || summary.scorecard ||
+      ((summary.report && (summary.report.codeops_scorecard || summary.report.scorecard)) || null);
+    if (scorecard && scorecard.codeops && typeof scorecard.codeops === "object") {
+      scorecard = scorecard.codeops;
+    }
     var sev = data.severity_counts || summary.severity_counts || {};
     var crit = Number(sev.critical || 0);
     var high = Number(sev.high || 0);
@@ -589,7 +593,7 @@
 
     var pdf = data.pdf || null;
     var cta = data.cta || {};
-    var ctaUrl = cta.url || "https://www.oneseventech.com/call";
+    var ctaUrl = cta.url || "https://www.oneseventech.com/book-a-call";
     var ctaText = cta.text || "Review Your Findings";
     if (/book a fix/i.test(String(ctaText))) ctaText = "Review Your Findings";
 
