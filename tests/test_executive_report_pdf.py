@@ -1,0 +1,302 @@
+"""Executive brief PDF: leadership layout, branding, save paths, and fallbacks."""
+
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from pypdf import PdfReader
+
+from codebase_diagnostics_mcp import state
+from codebase_diagnostics_mcp.models import Finding, Severity, ToolResult
+from codebase_diagnostics_mcp.tools import report as report_mod
+from codebase_diagnostics_mcp.tools.full_audit import run_full_codebase_audit
+from codebase_diagnostics_mcp.tools.report import (
+    REPORT_DIR_ENV,
+    build_report,
+    default_local_report_dir,
+    generate_executive_report,
+    resolve_local_output_dir,
+    to_markdown,
+    to_pdf,
+)
+from codebase_diagnostics_mcp.tools import report_pdf
+from codebase_diagnostics_mcp.tools.report_pdf import (
+    _headline_verdict,
+    _priority_actions,
+    _risk_grade,
+    _scorecard_pillars,
+    _top_risks,
+    build_pdf,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_report_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.delenv(REPORT_DIR_ENV, raising=False)
+    fake_home = tmp_path / "home"
+    downloads = fake_home / "Downloads"
+    downloads.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    yield
+
+
+def _seed_findings() -> None:
+    state.INVENTORY.clear()
+    state.RESULTS.clear()
+    state.INVENTORY.update(
+        {
+            "full_name": "acme/widgets",
+            "owner": "acme",
+            "repo": "widgets",
+            "ref": "main",
+            "default_branch": "main",
+        }
+    )
+    state.save_result(
+        ToolResult(
+            tool="audit_codebase_health",
+            summary={"health_score": 42, "ok": True},
+            findings=[
+                Finding(
+                    id="a1",
+                    tool="audit_codebase_health",
+                    category="legacy_hotspot",
+                    severity=Severity.CRITICAL,
+                    title="Legacy admin module still live",
+                    detail="src/legacy/admin.py is actively imported.",
+                    resource="src/legacy/admin.py",
+                    recommendation="Quarantine or rewrite the legacy admin module behind a feature flag.",
+                ),
+                Finding(
+                    id="a2",
+                    tool="audit_codebase_health",
+                    category="file_bloat",
+                    severity=Severity.HIGH,
+                    title="Monolithic service file",
+                    recommendation="Split the service module into cohesive packages.",
+                ),
+            ],
+        )
+    )
+    state.save_result(
+        ToolResult(
+            tool="assess_qa_testing_maturity",
+            summary={"qa_maturity_score": 35, "ok": True},
+            findings=[
+                Finding(
+                    id="q1",
+                    tool="assess_qa_testing_maturity",
+                    category="ci_workflow",
+                    severity=Severity.HIGH,
+                    title="No CI workflows detected",
+                    recommendation="Add a GitHub Actions workflow that runs unit tests on every PR.",
+                ),
+                Finding(
+                    id="q2",
+                    tool="assess_qa_testing_maturity",
+                    category="coverage_gap",
+                    severity=Severity.MEDIUM,
+                    title="Critical paths lack tests",
+                    recommendation="Add characterization tests around checkout and billing.",
+                ),
+            ],
+        )
+    )
+    state.save_result(
+        ToolResult(
+            tool="measure_dora_velocity",
+            summary={"ok": True},
+            findings=[
+                Finding(
+                    id="d1",
+                    tool="measure_dora_velocity",
+                    category="bus_factor",
+                    severity=Severity.MEDIUM,
+                    title="Bus factor concentrated in one author",
+                    recommendation="Spread ownership with pairing and documented runbooks.",
+                ),
+            ],
+        )
+    )
+
+
+def test_default_local_report_dir_prefers_downloads(tmp_path: Path) -> None:
+    fake_home = Path.home()
+    assert (fake_home / "Downloads").is_dir()
+    assert default_local_report_dir() == (
+        fake_home / "Downloads" / "Codebase Diagnostics Reports"
+    ).resolve()
+
+
+def test_env_override_and_relative_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    custom = tmp_path / "custom-reports"
+    monkeypatch.setenv(REPORT_DIR_ENV, str(custom))
+    assert resolve_local_output_dir(None) == custom.resolve()
+    assert resolve_local_output_dir("./reports") == custom.resolve()
+    assert resolve_local_output_dir("subdir") == (custom / "subdir").resolve()
+    abs_out = tmp_path / "abs"
+    assert resolve_local_output_dir(str(abs_out)) == abs_out.resolve()
+
+
+def test_executive_pdf_exists_nonempty_and_has_key_sections(tmp_path: Path) -> None:
+    _seed_findings()
+    out = generate_executive_report(format="pdf", output_dir=str(tmp_path / "out"))
+    summary = out["summary"]
+    assert summary["ok"] is True
+    pdf_path = Path(summary["files"]["pdf"])
+    assert pdf_path.is_absolute()
+    assert pdf_path.is_file()
+    assert pdf_path.stat().st_size > 1000
+    assert pdf_path.read_bytes().startswith(b"%PDF")
+    reader = PdfReader(str(pdf_path))
+    assert 1 <= len(reader.pages) <= 3
+    text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "Executive Brief" in text
+    assert "OneSeven Tech" in text
+    assert "CRITICAL ATTENTION" in text or "Action needed" in text
+    assert "Top risks for leadership" in text or "Priority actions" in text
+    assert "Priority actions" in text
+    assert "oneseventech.com/book-a-call" in text
+    assert "Review Your Findings" in text
+    assert "NEXT STEPS" in text
+    assert "acme/widgets" in text or "widgets" in text
+    # Markdown always returned alongside PDF
+    assert "Executive Brief" in summary["markdown"]
+    assert "book-a-call" in summary["markdown"]
+    assert summary["cta"]["url"].startswith("https://www.oneseventech.com/book-a-call")
+
+
+def test_executive_pdf_falls_back_when_generation_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_findings()
+
+    def boom(*_a, **_k):
+        raise RuntimeError("renderer exploded")
+
+    monkeypatch.setattr(report_mod, "_pdf_bytes", boom)
+    out = generate_executive_report(format="pdf", output_dir=str(tmp_path / "out"))
+    summary = out["summary"]
+    assert summary["ok"] is True
+    assert summary.get("pdf_error")
+    assert "PDF generation failed" in summary["pdf_error"]
+    assert "markdown" in summary and "Executive Brief" in summary["markdown"]
+    assert summary.get("files", {}).get("pdf") is None
+    # Client still gets full markdown content
+    assert "Priority actions" in summary["content"] or "Priority actions" in summary["markdown"]
+
+
+def test_executive_pdf_falls_back_when_folder_unwritable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_findings()
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+
+    def bad_dir(_output_dir=None):
+        return blocked
+
+    monkeypatch.setattr(report_mod, "resolve_local_output_dir", bad_dir)
+    out = generate_executive_report(format="pdf")
+    summary = out["summary"]
+    assert summary["ok"] is True
+    assert summary.get("output_error")
+    assert "Could not create or write report folder" in summary["output_error"]
+    assert summary.get("delivery") == "inline"
+    assert summary["markdown"]
+    # PDF still available inline as base64 when generation succeeded
+    pdf = summary.get("pdf") or {}
+    assert pdf.get("base64") or summary.get("pdf_error")
+
+
+def test_executive_helpers_pick_top_risks_and_actions() -> None:
+    findings = [
+        {
+            "severity": "critical",
+            "title": "Legacy admin module still live",
+            "category": "legacy_hotspot",
+            "recommendation": "Quarantine the legacy admin module.",
+        },
+        {
+            "severity": "high",
+            "title": "No CI workflows detected",
+            "category": "ci_workflow",
+            "recommendation": "Add a GitHub Actions workflow.",
+        },
+        {
+            "severity": "medium",
+            "title": "Bus factor concentrated",
+            "category": "bus_factor",
+            "recommendation": "Spread ownership.",
+        },
+    ]
+    risks = _top_risks(findings, limit=3)
+    assert len(risks) == 3
+    assert risks[0]["severity"] == "critical"
+    assert "Legacy" in risks[0]["title"]
+    assert "delivery" in risks[0]["impact"].lower() or "change risk" in risks[0]["impact"].lower()
+    actions = _priority_actions({"remediation_roadmap": []}, findings, limit=3)
+    assert actions[0].startswith("Quarantine")
+    grade = _risk_grade({"critical": 1, "high": 0, "medium": 0, "low": 0}, incomplete=False)
+    assert grade["grade"] == "F"
+    verdict = _headline_verdict(
+        {"severity_counts": {"critical": 1, "high": 0}, "findings": findings, "errors_total": 0},
+        grade,
+    )
+    assert "Action needed" in verdict
+
+
+def test_optional_scorecard_slot_renders_only_when_present(tmp_path: Path) -> None:
+    _seed_findings()
+    rep = build_report()
+    assert _scorecard_pillars(rep) == []
+    # Without pillars, PDF still builds and omits scorecard section title noise is fine.
+    out = tmp_path / "no-scorecard.pdf"
+    build_pdf(rep, "https://www.oneseventech.com/book-a-call", out)
+    text = "\n".join((p.extract_text() or "") for p in PdfReader(str(out)).pages)
+    assert "Engineering scorecard" not in text
+
+    rep_with = dict(rep)
+    rep_with["scorecard"] = {
+        "overall_grade": "C",
+        "overall_label": "Elevated risk",
+        "pillars": [
+            {"name": "Security", "grade": "D"},
+            {"name": "Quality", "grade": "C"},
+            {"name": "Delivery", "grade": "B"},
+        ],
+    }
+    out2 = tmp_path / "with-scorecard.pdf"
+    build_pdf(rep_with, "https://www.oneseventech.com/book-a-call", out2)
+    text2 = "\n".join((p.extract_text() or "") for p in PdfReader(str(out2)).pages)
+    assert "Engineering scorecard" in text2
+    assert "Security" in text2 or "D" in text2
+
+
+def test_markdown_format_still_works(mock_github) -> None:
+    run_full_codebase_audit("acme", "widgets")
+    result = generate_executive_report(format="markdown")
+    summary = result["summary"]
+    assert summary["ok"] is True
+    assert "Executive Brief" in summary["markdown"]
+    assert summary["content"] == summary["markdown"]
+    assert "book-a-call" in summary["markdown"]
+
+
+def test_pdf_source_points_at_book_a_call() -> None:
+    source = inspect.getsource(report_pdf)
+    assert "oneseventech.com/book-a-call" in source
+    assert "BOOK A FIX" not in source
+
+
+def test_to_pdf_direct_and_markdown_helpers(tmp_path: Path) -> None:
+    _seed_findings()
+    rep = build_report()
+    md = to_markdown(rep)
+    assert "Headline verdict" in md
+    assert "Priority actions" in md
+    pdf = tmp_path / "direct.pdf"
+    to_pdf(rep, "https://www.oneseventech.com/book-a-call", pdf)
+    assert pdf.read_bytes().startswith(b"%PDF")

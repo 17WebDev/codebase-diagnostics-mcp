@@ -14,7 +14,7 @@ Read-only **Codebase Diagnostics MCP** by [OneSeven Tech](https://oneseventech.c
 | `measure_dora_velocity` | PR cycle time, review cadence, deploy frequency, bus factor |
 | `inventory_tech_stack` | Languages, frameworks, DBs, cloud/infra, key dependencies |
 | `run_full_codebase_audit` | Runs all seven modules and aggregates findings |
-| `generate_executive_report` | Shareable Markdown/HTML executive report |
+| `generate_executive_report` | Shareable PDF executive brief (plus Markdown/HTML) for leadership |
 
 ## Run modes
 
