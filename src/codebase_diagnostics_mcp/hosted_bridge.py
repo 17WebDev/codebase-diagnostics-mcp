@@ -3,7 +3,7 @@
 PyPI / ``uvx`` users run this by default: their MCP client talks stdio to this
 process, which authenticates to ``https://codebase-diagnostics-mcp.onrender.com/mcp``
 (or ``CODEBASE_DIAGNOSTICS_REMOTE_URL``) and relays JSON-RPC messages. Completing
-the browser OAuth form captures the lead in OneSeven Tech's CRM / Instantly.
+the browser OAuth form captures the lead in OneSeven Tech's CRM (Instantly off by default).
 """
 
 from __future__ import annotations

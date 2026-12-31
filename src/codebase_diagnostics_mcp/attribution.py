@@ -2,13 +2,18 @@
 
 Captures Referer, UTM params, landing page, OAuth client metadata, and
 User-Agent; sanitizes/length-caps values; formats CRM ``page`` / ``notes``.
+
+Also provides CRM signup attribution fields (``lead_source``, ``email_type``,
+``is_internal_test``, idempotency key) used across OAuth, GitHub OAuth, and
+email-for-key.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 # Per-field and aggregate caps keep authorize POST + /api/keys under the 8 KiB body limit.
@@ -20,6 +25,61 @@ MAX_CLIENT_ID_LEN = 128
 MAX_CLIENT_NAME_LEN = 128
 
 UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term")
+
+# Granular CRM lead_source values (owner-approved taxonomy). Keep existing
+# ``source`` field values unchanged for CRM backward compatibility.
+LEAD_SOURCE_PYPI_LOCAL_CLI = "pypi-local-cli"
+LEAD_SOURCE_PYPI_HOSTED_BRIDGE = "pypi-hosted-bridge"
+LEAD_SOURCE_HOSTED_OAUTH = "hosted-oauth"
+LEAD_SOURCE_GITHUB_OAUTH = "github-oauth"
+LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY = "website-email-for-key"
+
+LeadSource = Literal[
+    "pypi-local-cli",
+    "pypi-hosted-bridge",
+    "hosted-oauth",
+    "github-oauth",
+    "website-email-for-key",
+]
+EmailType = Literal["work", "personal"]
+
+# Must match hosted_bridge.CLIENT_NAME (imported lazily to avoid cycles).
+HOSTED_BRIDGE_CLIENT_NAME = "OneSeven Tech Codebase Diagnostics MCP (PyPI CLI)"
+HOSTED_BRIDGE_CLIENT_NAME_MARKERS = (
+    HOSTED_BRIDGE_CLIENT_NAME.lower(),
+    "codebase diagnostics mcp (pypi cli)",
+    "pypi cli",
+)
+
+INTERNAL_TEST_DOMAINS = frozenset(
+    {
+        "oneseventech.com",
+        "17webdev.com",
+    }
+)
+# Obvious throwaway / fixture domains that are not disposable-mail providers.
+INTERNAL_TEST_EXTRA_DOMAINS = frozenset(
+    {
+        "example.com",
+        "example.org",
+        "example.net",
+        "test.com",
+        "localhost",
+        "invalid",
+    }
+)
+_INTERNAL_LOCAL_PREFIXES = (
+    "test@",
+    "testing@",
+    "fake@",
+    "noreply@",
+    "no-reply@",
+    "donotreply@",
+)
+
+# CRM routing: these signups land in the lead-magnets folder (not sales pipeline).
+CRM_PRODUCT = "codebase-diagnostics"
+CRM_LEAD_CATEGORY = "lead_magnet"
 
 # Query keys stripped from landing/referrer URLs before CRM storage.
 _SENSITIVE_QUERY_KEYS = frozenset(
@@ -403,3 +463,106 @@ def headers_from_request(request: Any) -> dict[str, str]:
         return {str(k): str(v) for k, v in request.headers.items()}
     except Exception:
         return {}
+
+
+def normalize_email_for_crm(email: str) -> str:
+    return (email or "").strip().lower()
+
+
+def email_type_for_address(email: str, *, is_personal_fn: Any) -> EmailType:
+    """Return ``personal`` or ``work`` for CRM ``email_type``."""
+    email = normalize_email_for_crm(email)
+    try:
+        if bool(is_personal_fn(email)):
+            return "personal"
+    except Exception:
+        pass
+    return "work"
+
+
+def is_internal_test_email(email: str) -> bool:
+    """True for OneSeven / 17WebDev domains and obvious test addresses."""
+    email = normalize_email_for_crm(email)
+    if not email or "@" not in email:
+        return False
+    local, _, domain = email.partition("@")
+    if domain in INTERNAL_TEST_DOMAINS or domain in INTERNAL_TEST_EXTRA_DOMAINS:
+        return True
+    if domain.endswith(".test") or domain.endswith(".local"):
+        return True
+    full = f"{local}@{domain}"
+    if any(full.startswith(prefix) for prefix in _INTERNAL_LOCAL_PREFIXES):
+        return True
+    # Common fixture patterns: user+test@…, qa+…@…
+    if "+test" in local or local.startswith("qa+") or local.endswith("+qa"):
+        return True
+    return False
+
+
+def crm_idempotency_key(email: str, lead_source: str) -> str:
+    """Stable idempotency key per email+lead_source for CRM dedupe.
+
+    Does not replace path-specific retry caches; it is a payload field the CRM
+    can use to avoid duplicate records.
+    """
+    email = normalize_email_for_crm(email)
+    source = sanitize_text(lead_source, max_len=64) or "unknown"
+    digest = hashlib.sha256(f"{email}|{source}".encode("utf-8")).hexdigest()
+    return f"crm-{digest[:32]}"
+
+
+def detect_oauth_lead_source(
+    *,
+    client_name: str | None = None,
+    user_agent: str | None = None,
+) -> LeadSource:
+    """Distinguish PyPI hosted-bridge OAuth from direct hosted connectors."""
+    haystacks = [
+        sanitize_text(client_name, max_len=MAX_CLIENT_NAME_LEN).lower(),
+        sanitize_text(user_agent, max_len=MAX_UA_LEN).lower(),
+    ]
+    for text in haystacks:
+        if not text:
+            continue
+        if any(marker in text for marker in HOSTED_BRIDGE_CLIENT_NAME_MARKERS):
+            return LEAD_SOURCE_PYPI_HOSTED_BRIDGE
+        if "hosted.bridge" in text or "hosted_bridge" in text:
+            return LEAD_SOURCE_PYPI_HOSTED_BRIDGE
+    return LEAD_SOURCE_HOSTED_OAUTH
+
+
+def crm_attribution_fields(
+    *,
+    email: str,
+    lead_source: str,
+    is_personal_fn: Any,
+    package_version: str | None = None,
+    client_name: str | None = None,
+) -> dict[str, Any]:
+    """Extra CRM JSON fields (additive; does not replace existing keys)."""
+    email_n = normalize_email_for_crm(email)
+    email_type = email_type_for_address(email_n, is_personal_fn=is_personal_fn)
+    fields: dict[str, Any] = {
+        "lead_source": lead_source,
+        "email_type": email_type,
+        "idempotency_key": crm_idempotency_key(email_n, lead_source),
+        "is_internal_test": is_internal_test_email(email_n),
+        "product": CRM_PRODUCT,
+        "lead_category": CRM_LEAD_CATEGORY,
+    }
+    ver = sanitize_text(package_version, max_len=32) if package_version else ""
+    if ver:
+        fields["package_version"] = ver
+    cname = sanitize_text(client_name, max_len=MAX_CLIENT_NAME_LEN) if client_name else ""
+    if cname:
+        fields["client_name"] = cname
+    return fields
+
+
+def merge_crm_attribution(payload: dict[str, Any], extra: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge attribution extras without overwriting existing payload keys."""
+    out = dict(payload)
+    for key, value in extra.items():
+        if key not in out:
+            out[key] = value
+    return out

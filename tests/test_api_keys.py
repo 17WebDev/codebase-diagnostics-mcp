@@ -68,12 +68,20 @@ async def _async_sent(**kwargs):  # noqa: ARG001
     return {"sent": True, "status": 200}
 
 
-def test_work_email_rejected_for_personal_domains(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_personal_email_domains_accepted_and_forwarded(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(keys, "forward_lead_async", _async_sent)
     for domain in ("gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com"):
-        resp = _post_keys(client, {"email": f"user@{domain}", "company": "Acme", "page": "/mcp/aws-diagnostics", "hp": ""})
-        assert resp.status_code == 400, domain
-        assert resp.json() == {"ok": False, "error": "Please use your work email."}
+        resp = _post_keys(
+            client,
+            {"email": f"user@{domain}", "company": "Acme", "page": "/mcp/codebase-diagnostics", "hp": ""},
+        )
+        assert resp.status_code == 200, domain
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["lead_forwarded"] is True
+        assert body["key"].startswith("ost_")
 
 
 def test_company_required(client: TestClient) -> None:
@@ -461,12 +469,17 @@ def test_forward_lead_posts_expected_payload(monkeypatch: pytest.MonkeyPatch) ->
     assert result["sent"] is True
     assert captured["url"] == TEST_LEAD_WEBHOOK_URL
     assert captured["timeout"] <= 5.0
-    assert captured["body"] == {
-        "email": "eng@acme.io",
-        "company": "Acme",
-        "source": "Codebase Diagnostics MCP",
-        "page": "/mcp/aws-diagnostics",
-    }
-    assert set(captured["body"]) <= keys.LEAD_PAYLOAD_ALLOWED_KEYS
+    body = captured["body"]
+    assert body["email"] == "eng@acme.io"
+    assert body["company"] == "Acme"
+    assert body["source"] == "Codebase Diagnostics MCP"
+    assert body["page"] == "/mcp/aws-diagnostics"
+    assert body["lead_source"] == "website-email-for-key"
+    assert body["email_type"] == "work"
+    assert body["product"] == "codebase-diagnostics"
+    assert body["lead_category"] == "lead_magnet"
+    assert body["idempotency_key"].startswith("crm-")
+    assert body["is_internal_test"] is False
+    assert set(body) <= keys.LEAD_PAYLOAD_ALLOWED_KEYS
     # Documented production URL (not used as send fallback).
     assert keys.DEFAULT_LEAD_WEBHOOK_URL == "https://ost-crm.onrender.com/api/public/leads"

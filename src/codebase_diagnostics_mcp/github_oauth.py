@@ -21,13 +21,12 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .attribution import LeadAttribution
+from .attribution import LEAD_SOURCE_GITHUB_OAUTH, LeadAttribution
 from .oauth import (
     OAUTH_LEAD_SOURCE,
     build_authorize_redirect,
     create_authorization_code,
     forward_instantly_lead_async,
-    forward_oauth_lead_async,
     normalize_email,
     oauth_lead_payload,
     pkce_challenge_s256,
@@ -437,11 +436,18 @@ def github_lead_payload(
     github_login: str = "",
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
-    payload = oauth_lead_payload(email, company, attribution=attribution)
+    payload = oauth_lead_payload(
+        email,
+        company,
+        attribution=attribution,
+        lead_source=LEAD_SOURCE_GITHUB_OAUTH,
+    )
     notes = str(payload.get("notes") or "")
     extra = f"GitHub OAuth login={github_login}." if github_login else "GitHub OAuth sign-in."
     payload["notes"] = f"{notes} {extra}".strip()
     payload["source"] = OAUTH_LEAD_SOURCE
+    # Force github lead_source even if oauth_lead_payload already set it.
+    payload["lead_source"] = LEAD_SOURCE_GITHUB_OAUTH
     if github_login:
         payload["github_login"] = github_login
     return payload
@@ -511,7 +517,12 @@ async def complete_github_callback(
 
         event_id = new_event_id()
         if not lead_webhook_allowed(email):
-            return {"sent": False, "skipped": True, "reason": "unverified_or_non_work_email", "payload": enriched}
+            return {
+                "sent": False,
+                "skipped": True,
+                "reason": "unverified_or_disposable_email",
+                "payload": enriched,
+            }
         url = resolve_lead_webhook_url()
         if not url:
             return {"sent": False, "reason": "Lead webhook not configured.", "payload": enriched}

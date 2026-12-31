@@ -36,6 +36,9 @@ from .attribution import (
     LeadAttribution,
     attribution_form_fields,
     attribution_source_page,
+    crm_attribution_fields,
+    detect_oauth_lead_source,
+    merge_crm_attribution,
     merge_notes,
 )
 from .public_url import (
@@ -61,6 +64,7 @@ from .security import (
     http_post_json,
     http_post_json_async,
     is_disposable_email,
+    should_enroll_instantly,
     should_forward_lead_webhook,
     _env_int,
 )
@@ -439,8 +443,24 @@ def validate_lead_fields(email: str, company: str) -> list[str]:
 
 
 def lead_webhook_allowed(email: str) -> bool:
-    """True when CRM/Instantly may be notified for this email (work + non-disposable)."""
+    """True when the CRM may be notified (valid non-disposable; personal allowed)."""
     return should_forward_lead_webhook(email, is_work_email_fn=is_work_email)
+
+
+def instantly_enrollment_enabled() -> bool:
+    """Instantly/marketing enrollment is off by default (owner policy).
+
+    Set ``INSTANTLY_ENROLLMENT_ENABLED=true`` plus Instantly credentials to opt in.
+    Even when enabled, only work emails enroll — never personal.
+    """
+    return _env_flag("INSTANTLY_ENROLLMENT_ENABLED", default=False)
+
+
+def lead_instantly_allowed(email: str) -> bool:
+    """True when Instantly/marketing may be notified (flag on + work email only)."""
+    if not instantly_enrollment_enabled():
+        return False
+    return should_enroll_instantly(email, is_work_email_fn=is_work_email)
 
 
 def has_invalid_email_syntax(email: str) -> bool:
@@ -779,13 +799,25 @@ def oauth_lead_payload(
     company: str,
     *,
     attribution: LeadAttribution | None = None,
+    lead_source: str | None = None,
 ) -> dict[str, Any]:
     """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads."""
+    from . import __version__
+
     email = normalize_email(email)
     company = company.strip()
     domain_type = email_domain_type(email)
     tags = lead_tags_for_email(email)
-    base_notes = f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company)."
+    client_name = attribution.client_name if attribution else ""
+    user_agent = attribution.user_agent if attribution else ""
+    resolved_source = lead_source or detect_oauth_lead_source(
+        client_name=client_name or None,
+        user_agent=user_agent or None,
+    )
+    base_notes = (
+        f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company). "
+        f"lead_source={resolved_source}."
+    )
     payload: dict[str, Any] = {
         "email": email,
         "company": company,
@@ -797,7 +829,16 @@ def oauth_lead_payload(
     source_page = attribution_source_page(attribution) if attribution else ""
     if source_page:
         payload["page"] = source_page
-    return payload
+    return merge_crm_attribution(
+        payload,
+        crm_attribution_fields(
+            email=email,
+            lead_source=resolved_source,
+            is_personal_fn=lambda value: email_domain_type(value) == EMAIL_DOMAIN_PERSONAL,
+            package_version=__version__,
+            client_name=client_name or None,
+        ),
+    )
 
 
 def log_oauth_event(payload: dict[str, Any]) -> None:
@@ -863,12 +904,12 @@ def forward_oauth_lead(
                 "event_id": event_id,
                 "route": "/oauth/authorize",
                 "outcome": "skipped",
-                "reason": "unverified_or_non_work_email",
+                "reason": "unverified_or_disposable_email",
                 "email_domain_type": email_domain_type(email),
             }
         )
         return _oauth_lead_skip_result(
-            email, company, "unverified_or_non_work_email", attribution=attribution
+            email, company, "unverified_or_disposable_email", attribution=attribution
         )
     url = (webhook_url or "").strip() or resolve_lead_webhook_url()
     if not url:
@@ -935,12 +976,12 @@ async def forward_oauth_lead_async(
                 "event_id": event_id,
                 "route": "/oauth/authorize",
                 "outcome": "skipped",
-                "reason": "unverified_or_non_work_email",
+                "reason": "unverified_or_disposable_email",
                 "email_domain_type": email_domain_type(email),
             }
         )
         return _oauth_lead_skip_result(
-            email, company, "unverified_or_non_work_email", attribution=attribution
+            email, company, "unverified_or_disposable_email", attribution=attribution
         )
     url = (webhook_url or "").strip() or resolve_lead_webhook_url()
     if not url:
@@ -1027,11 +1068,25 @@ def instantly_lead_payload(email: str, company: str, campaign_id: str) -> dict[s
 
 
 def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
-    """Best-effort Instantly campaign lead push; skipped when credentials are unset.
+    """Best-effort Instantly campaign lead push; off by default.
 
-    Never raises — OAuth authorize must still redirect on Instantly failures.
+    Requires ``INSTANTLY_ENROLLMENT_ENABLED=true`` plus credentials. Personal
+    emails never enroll. Never raises — OAuth authorize must still redirect.
     """
-    if not lead_webhook_allowed(email):
+    if not instantly_enrollment_enabled():
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_skipped",
+                "event_id": new_event_id(),
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
+                "reason": "enrollment_disabled",
+                "email_domain_type": email_domain_type(email),
+            }
+        )
+        return {"sent": False, "skipped": True, "reason": "enrollment_disabled"}
+
+    if not lead_instantly_allowed(email):
         log_oauth_event(
             {
                 "event": "oauth_instantly_skipped",
@@ -1103,7 +1158,20 @@ def forward_instantly_lead(email: str, company: str) -> dict[str, Any]:
 
 async def forward_instantly_lead_async(email: str, company: str) -> dict[str, Any]:
     """Non-blocking Instantly lead push (httpx.AsyncClient, short timeout)."""
-    if not lead_webhook_allowed(email):
+    if not instantly_enrollment_enabled():
+        log_oauth_event(
+            {
+                "event": "oauth_instantly_skipped",
+                "event_id": new_event_id(),
+                "route": "/oauth/authorize",
+                "outcome": "skipped",
+                "reason": "enrollment_disabled",
+                "email_domain_type": email_domain_type(email),
+            }
+        )
+        return {"sent": False, "skipped": True, "reason": "enrollment_disabled"}
+
+    if not lead_instantly_allowed(email):
         log_oauth_event(
             {
                 "event": "oauth_instantly_skipped",

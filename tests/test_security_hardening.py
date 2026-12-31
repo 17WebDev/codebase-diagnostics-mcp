@@ -360,23 +360,34 @@ def test_authorize_disposable_email_rejected(monkeypatch: pytest.MonkeyPatch) ->
     assert b"Disposable" in resp.body
 
 
-def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_personal_email_forwards_crm_skips_instantly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import LeadPostResult
+
     results: list[dict] = []
+
+    def fake_crm_post(url, payload, timeout=5.0):  # noqa: ARG001
+        return LeadPostResult(sent=True, status=200, raw=b'{"ok":true}')
+
+    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", fake_crm_post)
 
     async def crm(
         email: str, company: str, webhook_url: str | None = None, *, attribution=None
     ):  # noqa: ARG001
         out = oauth.forward_oauth_lead(email, company, attribution=attribution)
-        results.append(out)
+        results.append(("crm", out))
         return out
 
     async def instantly(email: str, company: str):
         out = oauth.forward_instantly_lead(email, company)
-        results.append(out)
+        results.append(("instantly", out))
         return out
 
     monkeypatch.setenv("INSTANTLY_API_KEY", "k")
     monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "c")
+    # Enrollment remains off by default — Instantly must skip.
+    monkeypatch.delenv("INSTANTLY_ENROLLMENT_ENABLED", raising=False)
     monkeypatch.setattr(oauth, "forward_oauth_lead_async", crm)
     monkeypatch.setattr(oauth, "forward_instantly_lead_async", instantly)
 
@@ -404,8 +415,13 @@ def test_authorize_personal_email_skips_crm_and_instantly(monkeypatch: pytest.Mo
     )
     _success_redirect_url(resp)
     assert len(results) == 2
-    assert all(r.get("skipped") is True for r in results)
-    assert all(r.get("reason") == "unverified_or_non_work_email" for r in results)
+    crm_result = next(r for kind, r in results if kind == "crm")
+    instantly_result = next(r for kind, r in results if kind == "instantly")
+    assert crm_result.get("sent") is True
+    assert crm_result["payload"]["email_type"] == "personal"
+    assert crm_result["payload"]["product"] == "codebase-diagnostics"
+    assert instantly_result.get("skipped") is True
+    assert instantly_result.get("reason") == "enrollment_disabled"
 
 
 def test_authorize_rate_limit_429(monkeypatch: pytest.MonkeyPatch) -> None:
