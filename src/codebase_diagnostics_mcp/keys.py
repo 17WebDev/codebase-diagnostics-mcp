@@ -1,31 +1,31 @@
 """Email-for-key lead capture and per-key MCP usage tracking.
 
 ``POST /api/keys`` issues ``ost_…`` keys for the product page lead form.
-Keys are stored in memory for the process lifetime (Render's filesystem is
-ephemeral). Tool usage on ``/mcp?key=…`` (or ``Authorization: Bearer ost_…``)
-is logged as one JSON line per event — never with tool arguments.
+New responses advertise the plain ``/mcp`` URL and tell users to sign in
+(OAuth Email + Company or GitHub). Keys remain in the JSON for API
+compatibility and for optional usage attribution via legacy ``?key=`` links
+or ``Authorization: Bearer ost_…`` — they are not an access gate under
+required OAuth.
 
-Bare ``/mcp`` without a key continues to work so directory reviews are not
-broken (when ``MCP_REQUIRE_OAUTH`` is false). Keys are optional telemetry, not
-an access gate.
+Legacy ``/mcp?key=…`` links keep working while ``MCP_ACCEPT_QUERY_KEYS`` is
+enabled (default). Set ``MCP_ACCEPT_QUERY_KEYS=false`` later to stop reading
+query keys without removing the code path. Tool usage is logged as one JSON
+line per event — never with tool arguments.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import os
 import re
 import secrets
-import sys
 import threading
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlencode
 
 logger = logging.getLogger(__name__)
 
@@ -252,10 +252,12 @@ def issue_key(
     qa = hp_status == "qa"
 
     key = f"ost_{_generate_token(email, company)}"
-    mcp_url = f"{mcp_public_url()}?{urlencode({'key': key})}"
+    # Plain connector URL only — never put the key (or email/company) in the URL.
+    mcp_url = mcp_public_url()
     claude_instructions = (
         "In Claude.ai, go to Settings -> Connectors -> Add custom connector and paste "
-        f"{mcp_url}"
+        f"{mcp_url}. When prompted, sign in with your work email and company name, "
+        "or Continue with GitHub."
     )
 
     lead_forwarded = False
@@ -451,14 +453,27 @@ def current_key() -> str | None:
     return _current_key.get()
 
 
+def accept_query_keys() -> bool:
+    """Whether ``/mcp?key=ost_…`` still associates usage (default: yes).
+
+    Set ``MCP_ACCEPT_QUERY_KEYS=false`` (or ``0`` / ``no`` / ``off``) to stop
+    reading keys from the query string after users have been notified. Bearer
+    ``ost_…`` headers are unaffected. Default is on so existing saved links
+    keep working.
+    """
+    raw = os.environ.get("MCP_ACCEPT_QUERY_KEYS", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def extract_key_from_request(request: Any) -> str | None:
-    """Read ``?key=`` or ``Authorization: Bearer ost_…`` from a Starlette request."""
-    try:
-        qp = request.query_params.get("key")
-        if qp and str(qp).startswith("ost_"):
-            return str(qp).strip()
-    except Exception:
-        pass
+    """Read ``?key=`` (when accepted) or ``Authorization: Bearer ost_…``."""
+    if accept_query_keys():
+        try:
+            qp = request.query_params.get("key")
+            if qp and str(qp).startswith("ost_"):
+                return str(qp).strip()
+        except Exception:
+            pass
     try:
         auth = request.headers.get("authorization") or request.headers.get("Authorization") or ""
     except Exception:

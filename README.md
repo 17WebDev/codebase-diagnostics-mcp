@@ -33,17 +33,19 @@ MCP_TRANSPORT=streamable-http MCP_REMOTE_MODE=1 codebase-diagnostics-mcp --host 
 ## Hosted endpoints
 
 - `GET /health` → `{"status":"ok"}`
-- `POST /mcp` — Streamable HTTP MCP (Bearer OAuth by default in remote mode)
-- `POST /api/keys` — email-for-key lead capture
+- `POST /mcp` — Streamable HTTP MCP (Bearer OAuth by default in remote mode). Use the plain `/mcp` URL and sign in when prompted (work email + company, or GitHub).
+- `POST /api/keys` — website signup lead capture (returns plain `mcp_url` + sign-in instructions; still issues an `ost_…` key for optional usage attribution)
 - `GET /.well-known/oauth-authorization-server`
 - `GET /.well-known/oauth-protected-resource`
 - `POST /oauth/register` — dynamic client registration
-- `GET|POST /oauth/authorize` — Email + Company + PKCE S256
+- `GET|POST /oauth/authorize` — Email + Company + GitHub + PKCE S256 (GET does not read email from the query string)
 - `POST /oauth/token`
+
+Saved connectors that still use `/mcp?key=ost_…` keep working (lead attribution / usage logging). Query-key acceptance stays on by default; set `MCP_ACCEPT_QUERY_KEYS=false` later to stop reading keys from the query string. Under required OAuth, an `ost_…` key alone is not sufficient for access.
 
 ## Lead capture & attribution
 
-Both email-for-key (`POST /api/keys`) and OAuth flows capture Referer, UTM params, landing page, User-Agent, and OAuth client metadata. Each successful work-email signup POSTs **once** to the CRM webhook.
+Both website signup (`POST /api/keys`) and OAuth sign-in (email form or GitHub) capture Referer, UTM params, landing page, User-Agent, and OAuth client metadata. Each successful work-email signup POSTs **once** to the CRM webhook. Website signup and a later OAuth sign-in with the same email each forward a lead today (two CRM posts; Instantly, when configured, uses `skip_if_in_campaign`).
 
 ### CRM webhook (`ONESEVEN_LEAD_WEBHOOK_URL`)
 

@@ -143,7 +143,7 @@ def test_qa_honeypot_skips_crm_and_marks_qa(client: TestClient, monkeypatch: pyt
     assert "company" not in issued[0]
 
 
-def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
+def test_successful_key_issuance_forwards_lead_and_returns_plain_mcp_url(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("MCP_KEY_SECRET", "test-secret-value")
@@ -167,10 +167,17 @@ def test_successful_key_issuance_forwards_lead_and_returns_mcp_url(
     body = resp.json()
     assert body["ok"] is True
     assert body["key"].startswith("ost_")
-    assert body["mcp_url"].startswith("https://codebase-diagnostics-mcp.onrender.com/mcp?key=ost_")
-    assert body["key"] in body["mcp_url"]
+    # New users get the plain /mcp link and sign-in instructions — never key/email in the URL.
+    assert body["mcp_url"] == "https://codebase-diagnostics-mcp.onrender.com/mcp"
+    assert "?" not in body["mcp_url"]
+    assert "key=" not in body["mcp_url"]
+    assert body["key"] not in body["mcp_url"]
     assert "Settings -> Connectors" in body["claude_instructions"]
-    assert body["key"] in body["claude_instructions"]
+    assert body["mcp_url"] in body["claude_instructions"]
+    assert "sign in" in body["claude_instructions"].lower()
+    assert "GitHub" in body["claude_instructions"]
+    assert body["key"] not in body["claude_instructions"]
+    assert "platform@acme.io" not in body["claude_instructions"]
     assert body["lead_forwarded"] is True
     assert len(forwarded) == 1
     assert forwarded[0]["email"] == "platform@acme.io"
@@ -268,6 +275,7 @@ def test_bare_mcp_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_keyed_mcp_query_param_still_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_ACCEPT_QUERY_KEYS", raising=False)
     monkeypatch.setattr(keys, "forward_lead", lambda **kwargs: {"sent": True})
     issued = keys.issue_key(email="eng@acme.io", company="Acme", page="/mcp/aws-diagnostics", hp="", forward=False)
     key = issued["key"]
@@ -280,6 +288,34 @@ def test_keyed_mcp_query_param_still_returns_200(monkeypatch: pytest.MonkeyPatch
                 "Content-Type": "application/json",
             },
         )
+    assert resp.status_code == 200, resp.text
+    # Legacy link still associates the key for usage attribution.
+    assert keys.extract_key_from_request(_QueryReq(key)) == key
+
+
+class _QueryReq:
+    def __init__(self, key: str):
+        self.query_params = {"key": key}
+        self.headers = {}
+
+
+def test_keyed_mcp_query_ignored_when_accept_query_keys_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_ACCEPT_QUERY_KEYS", "false")
+    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="", forward=False)
+    key = issued["key"]
+    assert keys.extract_key_from_request(_QueryReq(key)) is None
+    with _mcp_client(monkeypatch) as client:
+        resp = client.post(
+            f"/mcp?key={key}",
+            json=INITIALIZE_PAYLOAD,
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+        )
+    # MCP itself still works (OAuth not required in this fixture); only attribution is skipped.
     assert resp.status_code == 200, resp.text
 
 
@@ -325,16 +361,69 @@ def test_api_keys_mounted_on_real_server(monkeypatch: pytest.MonkeyPatch) -> Non
         mcp._session_manager = None
 
 
-def test_extract_key_from_query_and_bearer() -> None:
+def test_extract_key_from_query_and_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeReq:
         def __init__(self, key=None, auth=None):
             self.query_params = {"key": key} if key else {}
             self.headers = {"authorization": auth} if auth else {}
 
+    monkeypatch.delenv("MCP_ACCEPT_QUERY_KEYS", raising=False)
+    assert keys.accept_query_keys() is True
     assert keys.extract_key_from_request(FakeReq(key="ost_abc")) == "ost_abc"
     assert keys.extract_key_from_request(FakeReq(auth="Bearer ost_xyz")) == "ost_xyz"
     assert keys.extract_key_from_request(FakeReq(auth="Bearer other")) is None
     assert keys.extract_key_from_request(FakeReq()) is None
+
+
+def test_query_keys_disabled_still_allows_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeReq:
+        def __init__(self, key=None, auth=None):
+            self.query_params = {"key": key} if key else {}
+            self.headers = {"authorization": auth} if auth else {}
+
+    monkeypatch.setenv("MCP_ACCEPT_QUERY_KEYS", "false")
+    assert keys.accept_query_keys() is False
+    assert keys.extract_key_from_request(FakeReq(key="ost_abc")) is None
+    assert (
+        keys.extract_key_from_request(FakeReq(key="ost_ignored", auth="Bearer ost_xyz")) == "ost_xyz"
+    )
+
+
+def test_legacy_query_key_still_binds_for_usage_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Existing /mcp?key=ost_… links keep associating usage (attribution) by default."""
+    monkeypatch.delenv("MCP_ACCEPT_QUERY_KEYS", raising=False)
+    issued = keys.issue_key(email="eng@acme.io", company="Acme", hp="", forward=False)
+    key = issued["key"]
+
+    class FakeReq:
+        query_params = {"key": key}
+        headers = {}
+
+    bound = keys.bind_request_key(FakeReq(), session_id="sess-legacy")
+    assert bound == key
+    assert keys.key_for_session("sess-legacy") == key
+    assert keys.current_key() == key
+
+
+def test_issue_key_never_puts_secrets_in_generated_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-secret-value")
+    issued = keys.issue_key(
+        email="eng@acme.io", company="Acme Corp", page="/mcp/codebase-diagnostics", hp="", forward=False
+    )
+    assert issued["ok"] is True
+    mcp_url = issued["mcp_url"]
+    instructions = issued["claude_instructions"]
+    key = issued["key"]
+    assert mcp_url.endswith("/mcp")
+    assert "key=" not in mcp_url
+    assert "email=" not in mcp_url
+    assert "company=" not in mcp_url
+    assert key not in mcp_url
+    assert "eng@acme.io" not in mcp_url
+    assert "Acme Corp" not in mcp_url
+    assert key not in instructions
+    assert "eng@acme.io" not in instructions
+    assert "sign in" in instructions.lower()
 
 
 def test_tool_usage_log_never_includes_arguments(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
