@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from typing import Any
 
 from ..models import Severity
 from ._common import (
@@ -1767,7 +1768,8 @@ def inventory_tech_stack(
 
         # Read dependency manifests, infra evidence, and sample sources for imports.
         texts: dict[str, str] = {}
-        fetch_errors: list[str] = []
+        required_fetch_errors: list[str] = []
+        optional_fetch_errors: list[str] = []
         dep_paths = [p for p in manifests if _is_dep_manifest_path(p)][:25]
         infra_paths = [
             p for p in manifests if _is_infra_evidence_path(p) and p not in dep_paths
@@ -1778,19 +1780,26 @@ def inventory_tech_stack(
                 infra_paths.append(path)
             if len(infra_paths) >= 20:
                 break
+        source_paths = [p for p in _select_source_samples(paths) if p not in dep_paths]
 
-        def _fetch(path: str) -> None:
+        def _fetch(path: str, *, required: bool) -> None:
             try:
                 texts[path] = client.get_file_content(owner, repo, path, ref=ref_name)
             except Exception as exc:  # noqa: BLE001
-                fetch_errors.append(f"Failed to fetch `{path}`: {exc}")
+                msg = f"Failed to fetch `{path}`: {exc}"
+                if required:
+                    required_fetch_errors.append(msg)
+                else:
+                    optional_fetch_errors.append(msg)
 
-        for path in dep_paths + infra_paths:
-            _fetch(path)
-        for path in _select_source_samples(paths):
+        for path in dep_paths:
+            _fetch(path, required=True)
+        for path in infra_paths:
+            _fetch(path, required=False)
+        for path in source_paths:
             if path in texts:
                 continue
-            _fetch(path)
+            _fetch(path, required=False)
 
         detected = _detect_from_paths_and_text(paths, texts)
 
@@ -1805,6 +1814,13 @@ def inventory_tech_stack(
         key_deps_total = len(key_deps_all)
         key_deps = key_deps_all[:60]
 
+        dep_fetch_failed = bool(dep_paths) and not any(p in texts for p in dep_paths)
+        # Mild partial: some required manifests failed but at least one succeeded,
+        # and/or optional infra/source samples failed.
+        mild_partial = bool(optional_fetch_errors) or (
+            bool(required_fetch_errors) and not dep_fetch_failed
+        )
+
         if not languages:
             findings.append(
                 finding(
@@ -1816,7 +1832,9 @@ def inventory_tech_stack(
                     recommendation="Confirm repository contains source files.",
                 )
             )
-        if not manifests:
+        # Only raise "commit your manifests" when the tree truly has none —
+        # not when every fetch failed (that is an Errors + remediation case).
+        if not manifests and not dep_fetch_failed:
             findings.append(
                 finding(
                     tool=TOOL,
@@ -1825,24 +1843,6 @@ def inventory_tech_stack(
                     severity=Severity.MEDIUM,
                     title="No dependency manifests detected",
                     recommendation="Ensure package manifests are committed for reproducible builds.",
-                )
-            )
-        elif dep_paths and not any(p in texts for p in dep_paths):
-            findings.append(
-                finding(
-                    tool=TOOL,
-                    fid="deps:fetch_failed",
-                    category="dependencies",
-                    severity=Severity.HIGH,
-                    title="Dependency manifests could not be fetched",
-                    detail=(
-                        "Manifest paths were found in the tree, but every content fetch failed "
-                        "(auth, rate limit, or network). Dependencies were not assessed."
-                    ),
-                    recommendation=(
-                        "Retry with a GitHub token, or wait for rate-limit reset, then re-run "
-                        "inventory_tech_stack."
-                    ),
                 )
             )
         if "docker" in detected["cloud_infra"]:
@@ -1859,9 +1859,9 @@ def inventory_tech_stack(
 
         topics = list(meta.get("topics") or [])
         manifests_capped = manifests[:80]
-        dep_fetch_failed = bool(dep_paths) and not any(p in texts for p in dep_paths)
-        partial = bool(fetch_errors) or dep_fetch_failed
-        summary = {
+        partial = mild_partial or dep_fetch_failed
+        summary: dict[str, Any] = {
+            # Hard failure only when every required dependency manifest fetch failed.
             "ok": not dep_fetch_failed,
             "partial": partial,
             "full_name": meta.get("full_name") or f"{owner}/{repo}",
@@ -1874,6 +1874,13 @@ def inventory_tech_stack(
             "key_dependencies": key_deps,
             "topics": topics,
         }
+        if dep_fetch_failed:
+            summary["inventory_unavailable"] = True
+            summary["remediation"] = (
+                "Retry with a GitHub token, or wait for rate-limit reset, then re-run "
+                "inventory_tech_stack. Dependency inventory is unavailable until manifests "
+                "can be fetched."
+            )
         if key_deps_total > len(key_deps):
             summary["key_dependencies_total"] = key_deps_total
             summary["key_dependencies_truncated"] = True
@@ -1883,8 +1890,21 @@ def inventory_tech_stack(
         if len(topics) > 80:
             summary["topics_total"] = len(topics)
             summary["topics_truncated"] = True
-        # Cap error strings so presentation stays readable.
-        errors = fetch_errors[:20]
-        return finish_result(TOOL, summary, findings, errors=errors or None)
+        # Hard errors vs mild warnings — optional failures must not fail full_audit.
+        errors = required_fetch_errors[:20] if dep_fetch_failed else None
+        if dep_fetch_failed and not errors:
+            errors = [
+                "Dependency manifests could not be fetched (auth, rate limit, or network)."
+            ]
+        warnings: list[str] | None = None
+        if mild_partial:
+            warnings = (required_fetch_errors + optional_fetch_errors)[:20]
+        return finish_result(
+            TOOL,
+            summary,
+            findings,
+            errors=errors,
+            warnings=warnings,
+        )
     except Exception as exc:  # noqa: BLE001
         return safe_tool_error(TOOL, exc)

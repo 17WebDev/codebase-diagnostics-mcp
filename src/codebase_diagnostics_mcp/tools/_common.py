@@ -18,6 +18,8 @@ from ..github_client import (
 from ..models import Finding, Severity, ToolResult
 from ..remediation import build_remediation
 from ..untrusted import (
+    peel_untrusted_markers,
+    sanitize_repo_full_name,
     sanitize_untrusted,
     sanitize_untrusted_list,
     sanitize_untrusted_mapping,
@@ -106,14 +108,14 @@ def _sanitize_repo_meta(meta: dict[str, Any], owner: str, repo: str) -> dict[str
     """Return a copy of repo metadata with external string fields marked untrusted."""
     out = dict(meta)
     full = meta.get("full_name") or f"{owner}/{repo}"
-    out["full_name"] = sanitize_untrusted(full)
+    out["full_name"] = sanitize_repo_full_name(full)
     if meta.get("description") is not None:
-        out["description"] = sanitize_untrusted(meta.get("description"))
-    out["topics"] = sanitize_untrusted_list(meta.get("topics") or [])
+        out["description"] = sanitize_untrusted(meta.get("description"), mark=True)
+    out["topics"] = sanitize_untrusted_list(meta.get("topics") or [], mark=True)
     if meta.get("language") is not None:
-        out["language"] = sanitize_untrusted(meta.get("language"), max_len=128)
+        out["language"] = sanitize_untrusted(meta.get("language"), max_len=128, mark=True)
     if meta.get("default_branch") is not None:
-        out["default_branch"] = sanitize_untrusted(meta.get("default_branch"), max_len=256)
+        out["default_branch"] = sanitize_untrusted(meta.get("default_branch"), max_len=256, mark=True)
     return out
 
 
@@ -263,6 +265,9 @@ _PASS_THROUGH_KEYS = frozenset(
         "scorecard",
         "pillars",
         "book_a_fix_url",
+        "warnings",
+        "inventory_unavailable",
+        "remediation",
     }
 )
 
@@ -287,22 +292,33 @@ def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
             if isinstance(nested.get("inventory"), dict):
                 nested["inventory"] = _sanitize_inventory(nested["inventory"])
             if nested.get("repository") is not None:
-                nested["repository"] = sanitize_untrusted(nested.get("repository"))
+                nested["repository"] = sanitize_repo_full_name(nested.get("repository"))
             if nested.get("ref") is not None:
-                nested["ref"] = sanitize_untrusted(nested.get("ref"))
+                nested["ref"] = sanitize_untrusted(nested.get("ref"), mark=True)
             out[key] = nested
             continue
         if key in _EXTERNAL_STRING_KEYS:
             # Server-owned placeholders are not GitHub text — leave unmarked.
             if value == "(invalid-repository)":
                 out[key] = value
+            elif value is None:
+                out[key] = value
+            elif key in {"full_name", "repository"}:
+                out[key] = sanitize_repo_full_name(value)
             else:
-                out[key] = sanitize_untrusted(value) if value is not None else value
+                # Free text (description, language, branch, license, error): fence.
+                out[key] = sanitize_untrusted(value, mark=True)
             continue
         if key in _EXTERNAL_LIST_KEYS:
             if isinstance(value, list):
                 max_items = _EXTERNAL_LIST_MAX_ITEMS.get(key, 80)
-                out[key] = sanitize_untrusted_list(value, max_items=max_items)
+                if key == "key_dependencies":
+                    out[key] = sanitize_untrusted_list(
+                        value, max_items=max_items, package_names=True
+                    )
+                else:
+                    # Paths, topics, dirs — free text, keep fences.
+                    out[key] = sanitize_untrusted_list(value, max_items=max_items, mark=True)
                 # Disclose silent caps without changing the list field type.
                 if len(value) > max_items:
                     out[f"{key}_total"] = len(value)
@@ -312,7 +328,7 @@ def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
             continue
         if key in _EXTERNAL_MAPPING_KEYS:
             if isinstance(value, dict):
-                out[key] = sanitize_untrusted_mapping(value)
+                out[key] = sanitize_untrusted_mapping(value, mark_keys=True)
             else:
                 out[key] = value
             continue
@@ -322,7 +338,7 @@ def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(item, dict):
                     cleaned.append(
                         {
-                            "path": sanitize_untrusted(item.get("path")),
+                            "path": sanitize_untrusted(item.get("path"), mark=True),
                             "count": item.get("count"),
                         }
                     )
@@ -331,18 +347,31 @@ def _sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
             out[key] = cleaned
             continue
         if isinstance(value, str) and key.endswith(("_path", "_name", "path", "title", "detail")):
-            out[key] = sanitize_untrusted(value)
+            out[key] = sanitize_untrusted(value, mark=True)
             continue
         out[key] = value
     return out
 
 
-def finish_result(tool: str, summary: dict[str, Any], findings: list[Finding], errors: list[str] | None = None) -> dict[str, Any]:
+def finish_result(
+    tool: str,
+    summary: dict[str, Any],
+    findings: list[Finding],
+    errors: list[str] | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
     safe_summary = _sanitize_summary(summary)
-    safe_errors = [sanitize_untrusted(e, max_len=300) for e in (errors or [])]
+    safe_errors = [sanitize_untrusted(e, max_len=300, mark=True) for e in (errors or [])]
+    safe_warnings = [sanitize_untrusted(w, max_len=300, mark=True) for w in (warnings or [])]
+    if safe_warnings:
+        existing = safe_summary.get("warnings")
+        if isinstance(existing, list):
+            safe_summary["warnings"] = existing + safe_warnings
+        else:
+            safe_summary["warnings"] = safe_warnings
     result = ToolResult(tool=tool, summary=safe_summary, findings=findings, errors=safe_errors)
     state.save_result(result)
-    return {
+    payload = {
         "tool": tool,
         "ran_at": result.ran_at.isoformat(),
         "summary": safe_summary,
@@ -350,6 +379,9 @@ def finish_result(tool: str, summary: dict[str, Any], findings: list[Finding], e
         "findings_count": len(findings),
         "errors": result.errors,
     }
+    if safe_warnings:
+        payload["warnings"] = safe_warnings
+    return payload
 
 
 def finding(
@@ -369,12 +401,14 @@ def finding(
     effort: str | None = None,
     get_help: str | None = None,
 ) -> Finding:
-    safe_resource = sanitize_untrusted(resource) if resource is not None else None
-    # Remediation templates are server-owned. Only the path/resource slice is
-    # GitHub-derived, and that value is already sanitized above before embedding.
+    # Paths are free-text GitHub content — keep fences in structuredContent.
+    safe_resource = sanitize_untrusted(resource, mark=True) if resource is not None else None
+    # Remediation templates are server-owned. Embed a cleaned/peeled path so
+    # fix commands stay readable (no literal [untrusted] tokens in steps).
+    remediation_resource = peel_untrusted_markers(safe_resource) if safe_resource is not None else None
     guide = build_remediation(
         category,
-        resource=safe_resource,
+        resource=remediation_resource,
         why_it_matters=why_it_matters,
         fix_steps=fix_steps,
         fix_commands=fix_commands,
@@ -383,12 +417,14 @@ def finding(
         get_help=get_help,
     )
     return Finding(
-        id=sanitize_untrusted(fid, max_len=256),
+        # Server-owned identifiers / titles stay plain after cleaning.
+        id=sanitize_untrusted(fid, max_len=256, mark=False),
         tool=tool,
         category=category,
         severity=severity,
-        title=sanitize_untrusted(title),
-        detail=sanitize_untrusted(detail) if detail else "",
+        title=sanitize_untrusted(title, mark=False),
+        # Detail may embed GitHub text — fence it.
+        detail=sanitize_untrusted(detail, mark=True) if detail else "",
         resource=safe_resource,
         path=safe_resource,
         recommendation=recommendation,

@@ -49,13 +49,27 @@ def run_full_codebase_audit(
 
         modules: dict[str, dict] = {}
         errors: list[str] = []
+        warnings: list[str] = []
         finding_total = 0
+        hard_failure = False
         for name, runner in MODULE_RUNNERS:
             result = runner(owner=safe_owner, repo=safe_repo, ref=ref, token=token)
             modules[name] = result
             finding_total += int(result.get("findings_count") or len(result.get("findings") or []))
-            for err in result.get("errors") or []:
-                errors.append(f"{name}: {err}")
+            module_summary = result.get("summary") or {}
+            # Only hard module failures (ok=False) become aggregate errors / ok=False.
+            if module_summary.get("ok") is False:
+                hard_failure = True
+                for err in result.get("errors") or []:
+                    errors.append(f"{name}: {err}")
+                if module_summary.get("error"):
+                    errors.append(f"{name}: {module_summary.get('error')}")
+            else:
+                # Mild partials / optional fetch noise stay as warnings.
+                for warn in result.get("warnings") or module_summary.get("warnings") or []:
+                    warnings.append(f"{name}: {warn}")
+                for err in result.get("errors") or []:
+                    warnings.append(f"{name}: {err}")
 
         scores = {}
         for name, result in modules.items():
@@ -74,20 +88,29 @@ def run_full_codebase_audit(
                     scores[f"{name}.{key}"] = summary[key]
 
         summary = {
-            "ok": not errors,
+            "ok": not hard_failure,
+            "partial": bool(warnings) or hard_failure,
             "full_name": display_name,
             "ref": safe_ref,
             "modules_run": list(modules.keys()),
             "findings_total": finding_total,
             "scores": scores,
-            "modules": {k: {"summary": v.get("summary"), "findings_count": v.get("findings_count"), "errors": v.get("errors")} for k, v in modules.items()},
+            "modules": {
+                k: {
+                    "summary": v.get("summary"),
+                    "findings_count": v.get("findings_count"),
+                    "errors": v.get("errors"),
+                    "warnings": v.get("warnings"),
+                }
+                for k, v in modules.items()
+            },
         }
         # Aggregate findings lightly (cap) for the combined tool payload
         findings = []
         for result in modules.values():
             findings.extend(result.get("findings") or [])
         # finish_result expects Finding models; store summary only and return embedded modules
-        payload = finish_result(TOOL, summary, [], errors=errors)
+        payload = finish_result(TOOL, summary, [], errors=errors or None, warnings=warnings or None)
         payload["modules"] = modules
         payload["findings"] = findings[:200]
         payload["findings_count"] = finding_total

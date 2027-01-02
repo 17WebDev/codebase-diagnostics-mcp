@@ -62,11 +62,14 @@ def test_requests_shaped_pyproject_extracts_core_and_optional_deps() -> None:
         assert required in names, f"missing {required} in {sorted(names)}"
 
 
-def test_sanitize_default_does_not_wrap_markers() -> None:
-    out = sanitize_untrusted("psf/requests")
-    assert out == "psf/requests"
-    assert UNTRUSTED_OPEN not in out
-    assert UNTRUSTED_CLOSE not in out
+def test_validated_repo_stays_plain_free_text_is_fenced() -> None:
+    from codebase_diagnostics_mcp.untrusted import sanitize_repo_full_name
+
+    assert sanitize_repo_full_name("psf/requests") == "psf/requests"
+    # Free text defaults to fenced structuredContent.
+    out = sanitize_untrusted("Python HTTP for Humans.")
+    assert out.startswith(UNTRUSTED_OPEN)
+    assert out.endswith(UNTRUSTED_CLOSE)
 
 
 def _requests_transport() -> httpx.MockTransport:
@@ -148,6 +151,10 @@ def test_inventory_presents_requests_deps_without_markers(mock_requests_github) 
     assert "urllib3" in deps
     assert "certifi" in deps
     assert "idna" in deps
+    # Validated package names stay plain in structuredContent.
+    for dep in ("charset_normalizer", "urllib3", "certifi", "idna"):
+        assert UNTRUSTED_OPEN not in dep
+        assert dep in deps
 
     presented = present_tool_result("stack", result)
     text = presented.content[0].text if hasattr(presented, "content") else presented["content"][0]["text"]
@@ -159,6 +166,7 @@ def test_inventory_presents_requests_deps_without_markers(mock_requests_github) 
     assert "urllib3" in text
     assert "key_dependencies" in text
     assert "pyproject.toml" in text
+    assert "External repository data" in text or "external GitHub" in text.lower()
 
 
 def test_inventory_fetch_failures_surface_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,13 +203,21 @@ def test_inventory_fetch_failures_surface_errors(monkeypatch: pytest.MonkeyPatch
     result = inventory_tech_stack("psf", "requests")
     assert result["summary"].get("ok") is False
     assert result["summary"].get("partial") is True
+    assert result["summary"].get("inventory_unavailable") is True
     assert result.get("errors"), "expected fetch errors"
     assert not result["summary"].get("key_dependencies")
+    # No "commit your manifests" finding when every fetch failed.
+    titles = [f.get("title") for f in result.get("findings") or []]
+    assert not any("No dependency manifests detected" in str(t) for t in titles)
+    assert not any("could not be fetched" in str(t).lower() for t in titles)
 
     presented = present_tool_result("stack", result)
     text = presented.content[0].text if hasattr(presented, "content") else presented["content"][0]["text"]
     assert "### Errors" in text
-    assert "Failed to fetch" in text or "rate limit" in text.lower() or "403" in text
+    assert "Failed to fetch" in text or "rate limit" in text.lower() or "403" in text or "could not be fetched" in text.lower()
+    assert "unavailable" in text.lower()
+    assert "Remediation" in text or "retry" in text.lower()
+    assert "none detected" not in text.lower()
     assert "incomplete" in text.lower()
     is_error = getattr(presented, "isError", None)
     if is_error is None and isinstance(presented, dict):
