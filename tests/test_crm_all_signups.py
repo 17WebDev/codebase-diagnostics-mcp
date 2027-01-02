@@ -356,16 +356,58 @@ def test_github_lead_payload_personal_and_work() -> None:
     )
     assert personal["email"] == "person@gmail.com"
     assert personal["github_login"] == "octo"
+    # CRM allowlist: hosted GitHub must send hosted-oauth (never github-oauth).
     _assert_crm_magnet_fields(
-        personal, lead_source=attr.LEAD_SOURCE_GITHUB_OAUTH, email_type="personal"
+        personal, lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH, email_type="personal"
     )
+    assert personal["lead_source"] in attr.CRM_ALLOWED_LEAD_SOURCES
+    assert personal["lead_source"] != "github-oauth"
     assert "GitHub OAuth" in personal["notes"]
+    assert "GitHub OAuth" in personal["signup_source_detail"]
+    assert "signup_source" not in personal
 
     work = github_oauth.github_lead_payload("ops@acme.io", "Acme", github_login="ops")
     _assert_crm_magnet_fields(
-        work, lead_source=attr.LEAD_SOURCE_GITHUB_OAUTH, email_type="work"
+        work, lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH, email_type="work"
     )
     assert work["is_internal_test"] is False
+
+
+def test_github_oauth_lead_source_passes_crm_allowlist() -> None:
+    """Regression: CRM public-leads.js MCP_LEAD_SOURCES rejects github-oauth."""
+    crm_allowlist = {
+        "pypi-local-cli",
+        "pypi-hosted-bridge",
+        "hosted-oauth",
+        "website-email-for-key",
+        "report-opt-in",
+    }
+    assert attr.CRM_ALLOWED_LEAD_SOURCES == frozenset(crm_allowlist)
+    payload = github_oauth.github_lead_payload(
+        "person@gmail.com",
+        "Acme",
+        github_login="octo",
+        attribution=attr.LeadAttribution(client_name="Cursor"),
+    )
+    assert payload["lead_source"] == "hosted-oauth"
+    assert payload["lead_source"] in crm_allowlist
+    assert "github-oauth" not in payload["lead_source"]
+    assert "GitHub OAuth" in payload["signup_source_detail"]
+    assert "client_name=Cursor" in payload["signup_source_detail"]
+
+
+def test_hosted_email_oauth_payload_has_signup_source_detail() -> None:
+    payload = oauth.oauth_lead_payload(
+        "ops@acme.io",
+        "Acme",
+        attribution=attr.LeadAttribution(client_name="Claude Desktop"),
+        lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH,
+    )
+    assert payload["lead_source"] == "hosted-oauth"
+    assert payload["lead_source"] in attr.CRM_ALLOWED_LEAD_SOURCES
+    assert "hosted-email" in payload["signup_source_detail"]
+    assert "Claude Desktop" in payload["signup_source_detail"]
+    assert "signup_source" not in payload
 
 
 def test_github_callback_forwards_personal_email(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,7 +444,7 @@ def test_github_callback_forwards_personal_email(monkeypatch: pytest.MonkeyPatch
     assert result.sent is True
     assert posts[0]["email"] == "person@gmail.com"
     _assert_crm_magnet_fields(
-        posts[0], lead_source=attr.LEAD_SOURCE_GITHUB_OAUTH, email_type="personal"
+        posts[0], lead_source=attr.LEAD_SOURCE_HOSTED_OAUTH, email_type="personal"
     )
 
     # Instantly remains off.

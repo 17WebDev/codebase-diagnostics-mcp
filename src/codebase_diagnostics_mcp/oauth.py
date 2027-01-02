@@ -622,7 +622,10 @@ def validate_lead_fields(email: str, company: str) -> list[str]:
     elif not is_valid_email_syntax(email):
         errors.append("Enter a valid email address.")
     elif is_disposable_email(email):
-        errors.append("Disposable email addresses are not allowed.")
+        errors.append(
+            "Disposable email addresses are not allowed. "
+            "Ask the user for a different work or personal email address."
+        )
     if not company:
         errors.append("Company name is required.")
     elif len(company) < 2:
@@ -997,8 +1000,15 @@ def oauth_lead_payload(
     *,
     attribution: LeadAttribution | None = None,
     lead_source: str | None = None,
+    signup_path: str | None = None,
 ) -> dict[str, Any]:
-    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads."""
+    """JSON body POSTed to ONESEVEN_LEAD_WEBHOOK_URL for OAuth sign-in leads.
+
+    Hosted email sign-in uses CRM-allowlisted ``hosted-oauth`` and sets
+    ``signup_source_detail`` (e.g. ``hosted-email; client_name=…``) so testers
+    can distinguish paths. ``signup_source`` is omitted so the CRM can infer
+    Claude Directory / ChatGPT from ``client_name``.
+    """
     from . import __version__
 
     email = normalize_email(email)
@@ -1011,9 +1021,14 @@ def oauth_lead_payload(
         client_name=client_name or None,
         user_agent=user_agent or None,
     )
+    path_label = (signup_path or "hosted-email").strip() or "hosted-email"
+    detail_parts = [path_label]
+    if client_name:
+        detail_parts.append(f"client_name={client_name}")
+    signup_detail = "; ".join(detail_parts)[:2000]
     base_notes = (
         f"[{domain_type}] MCP OAuth 2.1 sign-in (Email + Company). "
-        f"lead_source={resolved_source}."
+        f"lead_source={resolved_source}; detail={signup_detail}."
     )
     payload: dict[str, Any] = {
         "email": email,
@@ -1022,11 +1037,12 @@ def oauth_lead_payload(
         "email_domain_type": domain_type,
         "tags": tags,
         "notes": merge_notes(base_notes, attribution) if attribution else base_notes,
+        "signup_source_detail": signup_detail,
     }
     source_page = attribution_source_page(attribution) if attribution else ""
     if source_page:
         payload["page"] = source_page
-    return merge_crm_attribution(
+    merged = merge_crm_attribution(
         payload,
         crm_attribution_fields(
             email=email,
@@ -1036,6 +1052,9 @@ def oauth_lead_payload(
             client_name=client_name or None,
         ),
     )
+    # Let CRM infer Signup Source from lead_source / client_name.
+    merged.pop("signup_source", None)
+    return merged
 
 
 def log_oauth_event(payload: dict[str, Any]) -> None:

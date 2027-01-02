@@ -26,20 +26,37 @@ MAX_CLIENT_NAME_LEN = 128
 
 UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term")
 
-# Granular CRM lead_source values (owner-approved taxonomy). Keep existing
-# ``source`` field values unchanged for CRM backward compatibility.
+# Granular CRM lead_source values. Must match ost-crm public-leads.js
+# ``MCP_LEAD_SOURCES`` exactly — unknown values are rejected with HTTP 400.
 LEAD_SOURCE_PYPI_LOCAL_CLI = "pypi-local-cli"
 LEAD_SOURCE_PYPI_HOSTED_BRIDGE = "pypi-hosted-bridge"
 LEAD_SOURCE_HOSTED_OAUTH = "hosted-oauth"
-LEAD_SOURCE_GITHUB_OAUTH = "github-oauth"
 LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY = "website-email-for-key"
+LEAD_SOURCE_REPORT_OPT_IN = "report-opt-in"
+# Legacy alias: GitHub hosted sign-in must POST ``hosted-oauth`` (CRM allowlist).
+# Keep the name for call-site clarity; never send ``github-oauth`` to the CRM.
+LEAD_SOURCE_GITHUB_OAUTH = LEAD_SOURCE_HOSTED_OAUTH
+
+CRM_ALLOWED_LEAD_SOURCES = frozenset(
+    {
+        LEAD_SOURCE_PYPI_LOCAL_CLI,
+        LEAD_SOURCE_PYPI_HOSTED_BRIDGE,
+        LEAD_SOURCE_HOSTED_OAUTH,
+        LEAD_SOURCE_WEBSITE_EMAIL_FOR_KEY,
+        LEAD_SOURCE_REPORT_OPT_IN,
+    }
+)
+
+# CRM ALL Leads "Signup Source" single-select labels (exact spelling).
+CRM_SIGNUP_SOURCE_PYPI = "PyPI"
+CRM_SIGNUP_SOURCE_CLI = "CLI"
 
 LeadSource = Literal[
     "pypi-local-cli",
     "pypi-hosted-bridge",
     "hosted-oauth",
-    "github-oauth",
     "website-email-for-key",
+    "report-opt-in",
 ]
 EmailType = Literal["work", "personal"]
 

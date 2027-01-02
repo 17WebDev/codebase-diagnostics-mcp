@@ -37,58 +37,24 @@ def test_intended_url_constant_is_ost_crm() -> None:
     assert oauth.DEFAULT_LEAD_WEBHOOK_URL == INTENDED_LEAD_WEBHOOK_URL
 
 
-def test_unset_webhook_sends_nothing_and_warns_once(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_unset_webhook_defaults_to_ost_crm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
-    posts: list[object] = []
-
-    def boom(*_a, **_k):
-        posts.append(1)
-        raise AssertionError("must not POST when webhook unset")
-
-    def no_network(*_a, **_k):
-        raise AssertionError("outside network must be blocked when webhook unset")
-
-    monkeypatch.setattr("codebase_diagnostics_mcp.keys.post_lead_json", boom)
-    monkeypatch.setattr("httpx.Client", no_network)
-    monkeypatch.setattr("httpx.AsyncClient", no_network)
-    with caplog.at_level(logging.WARNING, logger="codebase_diagnostics_mcp.lead_delivery"):
-        assert resolve_lead_webhook_url() is None
-        assert resolve_lead_webhook_url() is None  # warning once
-        result = keys.forward_lead(email="alex@example-corp.com", company="Example Corp")
-    assert result["sent"] is False
-    assert "not configured" in (result.get("reason") or "").lower()
-    assert posts == []
-    warns = [r for r in caplog.records if "lead_webhook_unconfigured" in r.getMessage()]
-    assert len(warns) == 1
-    msg = warns[0].getMessage()
-    assert "alex@example-corp.com" not in msg
-    assert "Example Corp" not in msg
-    assert "ost-crm.onrender.com" not in msg
+    assert resolve_lead_webhook_url() == INTENDED_LEAD_WEBHOOK_URL
+    assert resolve_lead_webhook_url() == "https://ost-crm.onrender.com/api/public/leads"
 
 
-def test_blank_webhook_sends_nothing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_blank_webhook_defaults_to_ost_crm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "   ")
-    posts: list[object] = []
+    assert resolve_lead_webhook_url() == INTENDED_LEAD_WEBHOOK_URL
 
-    def boom(*_a, **_k):
-        posts.append(1)
-        raise AssertionError("must not POST when webhook blank")
 
-    def no_network(*_a, **_k):
-        raise AssertionError("outside network must be blocked when webhook blank")
+def test_non_https_webhook_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp import registration
 
-    monkeypatch.setattr("codebase_diagnostics_mcp.oauth.post_lead_json", boom)
-    monkeypatch.setattr("httpx.Client", no_network)
-    monkeypatch.setattr("httpx.AsyncClient", no_network)
-    with caplog.at_level(logging.WARNING, logger="codebase_diagnostics_mcp.lead_delivery"):
-        result = oauth.forward_oauth_lead("alex@example-corp.com", "Example Corp")
-    assert result["sent"] is False
-    assert posts == []
-    assert any("lead_webhook_unconfigured" in r.getMessage() for r in caplog.records)
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://evil.example/leads")
+    assert resolve_lead_webhook_url() is None
+    # registration.crm_webhook_url must not fall back to production.
+    assert registration.crm_webhook_url() is None
 
 
 def test_retry_enqueued_for_503_not_for_400() -> None:
