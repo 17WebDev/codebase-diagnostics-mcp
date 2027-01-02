@@ -1,5 +1,7 @@
 # Codebase Diagnostics MCP
 
+<!-- mcp-name: io.github.17WebDev/codebase-diagnostics-mcp -->
+
 Read-only **Codebase Diagnostics MCP** by [OneSeven Tech](https://oneseventech.com). Nine engineering audit tools analyze a GitHub repository via the GitHub REST API — never writing to, modifying, or creating anything in user repositories.
 
 - **Product / support:** [oneseventech.com](https://www.oneseventech.com) · [mcp@oneseventech.com](mailto:mcp@oneseventech.com)

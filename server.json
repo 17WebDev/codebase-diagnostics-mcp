@@ -2,37 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.17WebDev/codebase-diagnostics-mcp",
   "title": "OneSeven Codebase Diagnostics",
-  "description": "Read-only GitHub codebase diagnostics MCP server by OneSeven Tech (audit, debt, due diligence, QA, DORA, stack inventory).",
+  "description": "Read-only GitHub codebase audit, tech debt, due diligence diagnostics MCP server by OneSeven Tech",
   "version": "0.1.1",
   "websiteUrl": "https://oneseventech.com",
   "repository": {
     "url": "https://github.com/17WebDev/codebase-diagnostics-mcp",
     "source": "github"
   },
-  "packages": [
+  "remotes": [
     {
-      "registryType": "pypi",
-      "registryBaseUrl": "https://pypi.org",
-      "identifier": "codebase-diagnostics-mcp",
-      "version": "0.1.1",
-      "runtimeHint": "uvx",
-      "transport": {
-        "type": "stdio"
-      },
-      "environmentVariables": [
-        {
-          "name": "GITHUB_TOKEN",
-          "description": "Read-only GitHub personal access token (repo contents + metadata). Required for private repos on the default local PyPI path.",
-          "isRequired": false,
-          "isSecret": true
-        },
-        {
-          "name": "CODEBASE_DIAGNOSTICS_LOCAL",
-          "description": "Optional alias for the default local stdio path (tools already run locally with no flags). Set to 1 for the same registration-gated local server.",
-          "isRequired": false,
-          "isSecret": false
-        }
-      ]
+      "type": "streamable-http",
+      "url": "https://codebase-diagnostics.mcp.oneseventech.com/mcp"
     }
   ]
 }
