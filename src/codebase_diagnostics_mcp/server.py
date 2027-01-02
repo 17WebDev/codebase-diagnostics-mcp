@@ -25,6 +25,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+import typing
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -323,7 +324,19 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     kind = TOOL_KINDS[fn.__name__]
     tool_name = fn.__name__
     sig = inspect.signature(fn)
-    params = [p for p in sig.parameters.values() if p.kind is not p.VAR_KEYWORD]
+    # Resolve Annotated/Field metadata in the *tool module* namespace before the
+    # wrapper is registered. Postponed string annotations would otherwise be
+    # re-evaluated under this server module and break Field(description=CONST).
+    try:
+        resolved_hints = typing.get_type_hints(fn, include_extras=True)
+    except Exception:
+        resolved_hints = {}
+    params: list[inspect.Parameter] = []
+    for p in sig.parameters.values():
+        if p.kind is p.VAR_KEYWORD:
+            continue
+        ann = resolved_hints.get(p.name, p.annotation)
+        params.append(p.replace(annotation=ann) if ann is not p.annotation else p)
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, ctx: Context = None, **kwargs: Any) -> Any:  # type: ignore[assignment]
@@ -404,7 +417,7 @@ def _bind_session(fn: Callable[..., Any]) -> Callable[..., Any]:
     wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
         parameters=[*params, inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context, default=None)]
     )
-    wrapper.__annotations__ = {**getattr(fn, "__annotations__", {}), "ctx": Context}
+    wrapper.__annotations__ = {**resolved_hints, "ctx": Context}
     return wrapper
 
 

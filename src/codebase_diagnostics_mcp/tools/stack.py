@@ -5,13 +5,19 @@ from __future__ import annotations
 import json
 import re
 import tomllib
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ..models import Severity
 from ._common import (
     CLOUD_HINTS,
     DB_HINTS,
     FRAMEWORK_HINTS,
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     finish_result,
@@ -1751,12 +1757,26 @@ def _select_source_samples(paths: list[str], *, limit: int = _SOURCE_SAMPLE_LIMI
 
 
 def inventory_tech_stack(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Detect languages, frameworks, databases, cloud/infra, and key dependencies."""
+    """Inventory languages, frameworks, databases, cloud/infra evidence, and key dependencies.
+
+    Use when you need a stack map before deeper debt or diligence work. Prefer
+    ``run_tech_due_diligence`` for license/wrapper/AI liability, or
+    ``run_full_codebase_audit`` to include every module. Detection is heuristic
+    from manifests and sampled sources — not a live runtime probe.
+
+    Reads languages, dependency manifests, infra files, and sampled sources via
+    the read-only GitHub API (often dozens of content GETs). Auth: optional
+    read-only ``token``, or hosted GitHub sign-in for private repos.
+
+    Returns stack inventory findings/summary. Typical cost: higher than single
+    audit modules; expect more API calls and several–tens of seconds on large
+    monorepos.
+    """
     try:
         client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)

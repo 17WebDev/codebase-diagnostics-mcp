@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from ..models import Severity
 from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     finish_result,
@@ -30,12 +38,25 @@ BRITTLE_HINTS = ("sleep(", "waitForTimeout", "flake", "flaky", "skip(", "xit(", 
 
 
 def assess_qa_testing_maturity(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Test detection, ratios, CI checks, coverage gaps, brittle/flaky signals."""
+    """Assess QA/testing maturity: frameworks, test ratios, CI presence, coverage gaps, brittle signals.
+
+    Use when evaluating automated testing posture or CI quality gates. Prefer
+    ``measure_dora_velocity`` for delivery/PR cycle metrics, or
+    ``run_full_codebase_audit`` for all modules. Not a substitute for running the
+    test suite itself.
+
+    Reads the tree, workflow files, and sampled test sources via the read-only
+    GitHub API. Auth: optional read-only ``token``, or hosted GitHub sign-in for
+    private repos.
+
+    Returns maturity findings and ratios. Typical cost: light–medium GitHub
+    quota; a few seconds on typical repos.
+    """
     try:
         client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)

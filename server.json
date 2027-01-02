@@ -3,7 +3,7 @@
   "name": "io.github.17WebDev/codebase-diagnostics-mcp",
   "title": "OneSeven Codebase Diagnostics",
   "description": "Read-only GitHub codebase audit, tech debt, due diligence diagnostics MCP server by OneSeven Tech",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "websiteUrl": "https://oneseventech.com",
   "repository": {
     "url": "https://github.com/17WebDev/codebase-diagnostics-mcp",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "codebase-diagnostics-mcp",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

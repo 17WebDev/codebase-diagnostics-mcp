@@ -25,6 +25,38 @@ from ..untrusted import (
     sanitize_untrusted_mapping,
 )
 
+# MCP inputSchema parameter descriptions (TDQS Parameter Semantics / schema coverage).
+# Use with Annotated: ``owner: Annotated[str, Field(description=OWNER_DESC)]``.
+OWNER_DESC = (
+    "GitHub repository owner (organization or user login). "
+    "Example: `17WebDev`."
+)
+REPO_DESC = (
+    "GitHub repository name without the owner prefix. "
+    "Example: `codebase-diagnostics-mcp`."
+)
+REF_DESC = (
+    "Optional git ref: branch name, tag, or commit SHA. "
+    "When omitted, uses the repository default branch. "
+    "Examples: `main`, `v1.2.0`, `abc1234`."
+)
+TOKEN_DESC = (
+    "Optional read-only GitHub token (classic PAT or fine-grained with "
+    "Contents: Read). Use for private repos when you are not signed in "
+    "with GitHub on the hosted server. Hosted GitHub sign-in with `repo` "
+    "scope covers private access without passing a token. Never pass a "
+    "write-capable token — this server only issues GET requests. "
+    "Example: `github_pat_…`."
+)
+OPTIONAL_OWNER_DESC = (
+    "Optional GitHub owner when the session has no prior audit results "
+    "and a full audit should run first. Example: `17WebDev`."
+)
+OPTIONAL_REPO_DESC = (
+    "Optional GitHub repository name paired with `owner` to run a full "
+    "audit before generating the brief. Example: `codebase-diagnostics-mcp`."
+)
+
 SOURCE_EXTS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".rb", ".php",
     ".cs", ".cpp", ".c", ".h", ".swift", ".scala", ".vue", ".svelte", ".m", ".mm",

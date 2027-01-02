@@ -13,7 +13,9 @@ import os
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from .. import state
 from ..github_client import is_valid_owner_name, is_valid_repo_name
@@ -31,7 +33,14 @@ from ..untrusted import (
     sanitize_repo_full_name,
     sanitize_untrusted,
 )
-from ._common import finish_result, safe_tool_error
+from ._common import (
+    OPTIONAL_OWNER_DESC,
+    OPTIONAL_REPO_DESC,
+    REF_DESC,
+    TOKEN_DESC,
+    finish_result,
+    safe_tool_error,
+)
 
 TOOL = "generate_executive_report"
 BOOK_URL = BOOK_A_CALL_URL
@@ -643,25 +652,49 @@ def _pdf_bytes(rep: dict[str, Any], link: str) -> bytes:
 
 
 def generate_executive_report(
-    owner: str | None = None,
-    repo: str | None = None,
-    ref: str | None = None,
-    token: str | None = None,
-    format: str = "pdf",
-    output_dir: str | None = None,
+    owner: Annotated[str | None, Field(description=OPTIONAL_OWNER_DESC)] = None,
+    repo: Annotated[str | None, Field(description=OPTIONAL_REPO_DESC)] = None,
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
+    format: Annotated[
+        str,
+        Field(
+            description=(
+                "Output format: `pdf` (default leadership brief), `markdown`, "
+                "`html`, or `all`. Markdown is always included alongside PDF."
+            )
+        ),
+    ] = "pdf",
+    output_dir: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional local output directory. Defaults to "
+                "`~/Downloads/Codebase Diagnostics Reports` (or "
+                "`CODEBASE_DIAGNOSTICS_REPORT_DIR`). Relative paths resolve against "
+                "that default — not the process cwd. Ignored in hosted/remote mode "
+                "(short-lived download link instead)."
+            )
+        ),
+    ] = None,
 ) -> dict:
-    """Generate a shareable executive brief (PDF + Markdown) from session results.
+    """Compile session diagnostic findings into a shareable executive brief (PDF + Markdown).
 
-    Side effects: saves a report file (PDF/Markdown/HTML locally, or a short-lived
-    hosted ``/reports/<token>.pdf`` download in remote mode). Not read-only or
-    idempotent — each call can create a new artifact.
+    Use after ``run_full_codebase_audit`` or individual modules when the user wants
+    a leadership PDF. If the session has no results and you pass ``owner``+``repo``,
+    this tool runs ``run_full_codebase_audit`` first. Prefer the individual audit
+    tools when you only need JSON findings without a report artifact.
 
-    Runs a full audit first when the session is empty and ``owner``/``repo`` are
-    provided. Default ``format`` is ``pdf`` (leadership brief). Markdown and HTML
-    remain available. The PDF is saved under
-    ``~/Downloads/Codebase Diagnostics Reports`` (or ``CODEBASE_DIAGNOSTICS_REPORT_DIR``);
-    absolute ``files.pdf`` is returned. Full Markdown is always returned so clients
-    still get content if PDF generation or save fails.
+    Side effects (matches annotations: not read-only, not idempotent): writes a
+    PDF/Markdown/HTML under the reports directory locally, or creates a short-lived
+    hosted ``/reports/<token>.pdf`` download in remote mode — each call can create
+    a new artifact. Underlying GitHub access remains read-only GET.
+
+    Auth for any pre-report audit: optional read-only ``token``, or hosted GitHub
+    sign-in for private repos. Returns Markdown (always), optional HTML, PDF path
+    or hosted download metadata, and structured report fields. Typical cost: PDF
+    render is local CPU; if a full audit must run first, add that module cost
+    (often the dominant latency).
     """
     try:
         if owner and repo and not state.RESULTS:

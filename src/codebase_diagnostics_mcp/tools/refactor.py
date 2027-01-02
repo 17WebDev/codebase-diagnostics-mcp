@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from ..models import Severity
 from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     file_size_map,
@@ -19,12 +27,25 @@ TOOL = "assess_refactor_vs_rebuild"
 
 
 def assess_refactor_vs_rebuild(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Keep-vs-Rewrite decision with rubric, risks, and 90-day stabilization estimate."""
+    """Recommend keep-and-refactor vs rewrite with a scored rubric and 90-day stabilization estimate.
+
+    Use when deciding whether to invest in the current codebase or rebuild.
+    Prefer ``assess_technical_debt`` or ``assess_qa_testing_maturity`` when you
+    only need debt or test signals; use ``run_full_codebase_audit`` for the full
+    pack before ``generate_executive_report``.
+
+    Reads tree metadata, test ratios, and Actions workflows via the read-only
+    GitHub API. Auth: optional read-only ``token``, or hosted GitHub sign-in for
+    private repos.
+
+    Returns a keep/hybrid/rebuild leaning decision, factor scores, and findings.
+    Typical cost: light–medium (tree + workflows); usually a few seconds.
+    """
     try:
         client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)
