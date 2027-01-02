@@ -166,6 +166,8 @@ def test_authorize_get_renders_branded_form() -> None:
     assert "Connect MCP" in html
     assert "Continue with GitHub" in html
     assert "Free. Takes 10 seconds." in html
+    assert "Sign in with GitHub (identity scopes only) or your email to connect this MCP server. Free. Takes 10 seconds." in html
+    assert "your work email" not in html
     assert 'class="brand"' not in html
     assert challenge in html
 
@@ -213,6 +215,8 @@ def test_authorize_page_has_no_free_copy() -> None:
     connect_btn = [b for b in html.split("<button")[1:] if "Connect MCP" in b][0].split("</button>", 1)[0]
     assert "free" not in connect_btn.lower()
     assert "Free. Takes 10 seconds." in html
+    assert "Sign in with GitHub (identity scopes only) or your email to connect this MCP server. Free. Takes 10 seconds." in html
+    assert "your work email" not in html
     assert "We use this only to follow up on your diagnostics interest." not in html
     assert 'class="brand"' not in html
     assert '<label for="email">Email</label>' in html

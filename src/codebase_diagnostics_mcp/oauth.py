@@ -1735,7 +1735,7 @@ def render_authorize_page(
 <body>
   <main class="card">
     <h1>Connect Codebase Diagnostics MCP</h1>
-    <p class="sub">Sign in with GitHub (identity scopes only) or your work email to connect this MCP server. Free. Takes 10 seconds.</p>
+    <p class="sub">Sign in with GitHub (identity scopes only) or your email to connect this MCP server. Free. Takes 10 seconds.</p>
     {err_html}
     {github_block}
     <form method="post" action="/oauth/authorize" autocomplete="on">
