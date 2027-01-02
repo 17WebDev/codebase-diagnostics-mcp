@@ -1,11 +1,11 @@
 """Read-only GitHub REST client for codebase diagnostics.
 
 Only GET requests are issued. Never creates, updates, or deletes repository
-resources. Auth via ``token`` argument, session-bound GitHub OAuth subject
-(``github:<user_id>``), ``GITHUB_TOKEN`` / ``GH_TOKEN`` in local/non-hosted
-mode only, or (remote mode only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` when no
-explicit/OAuth token is available. ``GITHUB_TOKEN`` / ``GH_TOKEN`` stay
-disabled when ``MCP_REMOTE_MODE`` is set.
+resources. Auth via explicit ``token``, a token saved on the session
+connection, session-bound GitHub OAuth subject (``github:<user_id>``),
+``GITHUB_TOKEN`` / ``GH_TOKEN`` in local/non-hosted mode only, or (remote
+mode only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` when none of the above apply.
+``GITHUB_TOKEN`` / ``GH_TOKEN`` stay disabled when ``MCP_REMOTE_MODE`` is set.
 """
 
 from __future__ import annotations
@@ -274,10 +274,13 @@ def parse_owner_repo(value: str) -> tuple[str, str]:
 def resolve_token(token: str | None = None, *, identity: str | None = None) -> str | None:
     """Resolve a GitHub token without logging or returning secrets to callers beyond use.
 
-    Preference: explicit ``token`` → session-bound GitHub OAuth token for a
-    GitHub-only ``identity`` (``github:<user_id>``) → (remote mode only)
-    ``HOSTED_GITHUB_PUBLIC_TOKEN`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env
+    Preference for this helper: explicit ``token`` → session-bound GitHub OAuth
+    token for a GitHub-only ``identity`` (``github:<user_id>``) → (remote mode
+    only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env
     (local CLI / non-hosted only).
+
+    ``client_from_session`` inserts a session-saved connection token after the
+    explicit tool ``token`` and before OAuth / hosted fallbacks.
 
     In hosted remote mode (``MCP_REMOTE_MODE``), ``GITHUB_TOKEN`` / ``GH_TOKEN``
     stay disabled so users cannot inherit a general server-level token. The
@@ -367,10 +370,11 @@ class GitHubClient:
             raise GitHubError("GitHub access forbidden (403). Check token scopes / rate limits.", status_code=403)
         if resp.status_code == 404:
             # Private repos look like 404 to tokens without access (including the
-            # hosted public-only PAT). Point users at GitHub sign-in / a private-capable token.
+            # hosted public-only PAT). Hosted GitHub OAuth is identity-only, so
+            # point users at a read-only token that can see the repo.
             raise GitHubError(
                 "GitHub resource not found (404). If this is a private repository, "
-                "sign in with GitHub or provide a token with private repo access.",
+                "pass a read-only token that has access to it.",
                 status_code=404,
             )
         if resp.status_code >= 400:
@@ -534,7 +538,12 @@ class GitHubClient:
 
 
 def client_from_session(token: str | None = None) -> GitHubClient:
-    """Build a client using explicit token, session OAuth identity, connection, or env."""
+    """Build a client using explicit, session-saved, OAuth, hosted, or env token.
+
+    Order: explicit tool ``token`` → session-saved connection token → GitHub
+    OAuth identity token → ``HOSTED_GITHUB_PUBLIC_TOKEN`` (remote only) /
+    ``GITHUB_TOKEN`` / ``GH_TOKEN`` (local only).
+    """
     from . import state
 
     sess = state.get_session()
@@ -548,13 +557,16 @@ def client_from_session(token: str | None = None) -> GitHubClient:
     conn = sess.connection
     if token:
         return GitHubClient(token)
-    # Prefer session-bound GitHub OAuth token for hosted MCP users.
+    # A token saved on the session (e.g. from a prior tool call) beats OAuth and
+    # the hosted public-repo fallback so a one-shot private-capable token sticks.
+    if isinstance(conn, dict):
+        saved = conn.get("token")
+        if saved and str(saved).strip():
+            return GitHubClient(str(saved).strip())
+    if isinstance(conn, GitHubClient) and conn.token:
+        return conn
     if identity:
         resolved = resolve_token(None, identity=identity)
         if resolved:
             return GitHubClient(resolved)
-    if isinstance(conn, dict) and conn.get("token"):
-        return GitHubClient(str(conn["token"]))
-    if isinstance(conn, GitHubClient):
-        return conn
     return GitHubClient()

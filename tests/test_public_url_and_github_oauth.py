@@ -671,6 +671,58 @@ def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
     assert client_from_session(token="explicit_session_token").token == "explicit_session_token"
 
 
+def test_hosted_mode_session_saved_token_beats_hosted_and_oauth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    github_oauth.store_github_token(
+        identity="github:88",
+        access_token="gho_oauth_lower_priority",
+        github_id=88,
+        github_login="oauth-user-2",
+        email="oauth2@acme.io",
+        company="Acme",
+    )
+    state.set_current_session("hosted-session-saved")
+    gh_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "hosted-session-saved",
+        sid=gh_sid,
+        sub=state.github_oauth_subject(88),
+        email="oauth2@acme.io",
+    )
+    state.get_session().connection = {
+        "token": "session_saved_private_pat",
+        "owner": "acme",
+        "repo": "private-app",
+    }
+    assert client_from_session().token == "session_saved_private_pat"
+    assert client_from_session(token="explicit_wins").token == "explicit_wins"
+
+    # Without a saved connection token, OAuth still beats the hosted public PAT.
+    state.get_session().connection = {"owner": "acme", "repo": "public-app"}
+    assert client_from_session().token == "gho_oauth_lower_priority"
+
+
+def test_hosted_mode_session_saved_token_beats_hosted_for_email_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    state.set_current_session("hosted-email-saved")
+    email_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "hosted-email-saved",
+        sid=email_sid,
+        sub=state.email_oauth_subject("ops@acme.io"),
+        email="ops@acme.io",
+    )
+    assert client_from_session().token == "hosted_public_pat"
+    state.get_session().connection = {"token": "user_private_pat"}
+    assert client_from_session().token == "user_private_pat"
+
+
 def test_local_mode_ignores_hosted_github_public_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -691,7 +743,9 @@ def test_local_mode_still_allows_env_github_token_fallback(monkeypatch: pytest.M
     assert client_from_session().token == "env_gh_local_ok"
 
 
-def test_github_404_mentions_private_repo_github_signin(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_github_404_points_to_read_only_token_not_github_signin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from codebase_diagnostics_mcp.github_client import GitHubClient, GitHubError
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -703,7 +757,8 @@ def test_github_404_mentions_private_repo_github_signin(monkeypatch: pytest.Monk
     msg = str(excinfo.value)
     assert "404" in msg
     assert "private" in msg.lower()
-    assert "sign in with GitHub" in msg
+    assert "read-only token" in msg
+    assert "sign in with GitHub" not in msg
     assert "hosted_public_pat" not in msg
 
 
