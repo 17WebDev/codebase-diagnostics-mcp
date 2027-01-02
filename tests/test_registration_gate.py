@@ -222,6 +222,37 @@ def test_hosted_http_removes_register_tool(monkeypatch: pytest.MonkeyPatch) -> N
     assert "register" in {t.name for t in tools2}
 
 
+def test_mcp_instructions_are_mode_aware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hosted HTTP must not tell clients to call ``register`` (tool is absent)."""
+    # Default / local text requires register-first.
+    server_mod.apply_mcp_instructions(hosted=False)
+    local = mcp.instructions or ""
+    assert "`register`" in local
+    assert "Before any diagnostic" in local
+    assert "do not call a `register` tool" not in local
+
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-secret-for-hosted-instructions")
+    with patch.object(server_mod.oauth, "ensure_oauth_signing_configured"):
+        with patch.object(server_mod, "anyio") as mock_anyio:
+            mock_anyio.run.side_effect = lambda *_a, **_k: None
+            server_mod._run_http_server(host="127.0.0.1", port=9)
+
+    hosted = mcp.instructions or ""
+    assert hosted == server_mod.HOSTED_MCP_INSTRUCTIONS
+    assert "already registers the user" in hosted
+    assert "do not call a `register` tool" in hosted
+    assert "not available on this server" in hosted
+    # Must not push the local register-first path.
+    assert "Before any diagnostic tool" not in hosted
+    assert "via the `register` tool" not in hosted
+
+    server_mod.restore_register_tool()
+    restored = mcp.instructions or ""
+    assert restored == server_mod.LOCAL_MCP_INSTRUCTIONS
+    assert "`register`" in restored
+    assert "via the `register` tool" in restored
+
+
 def test_default_webhook_url_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     from codebase_diagnostics_mcp.lead_delivery import (
         INTENDED_LEAD_WEBHOOK_URL,
