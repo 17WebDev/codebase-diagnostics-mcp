@@ -216,7 +216,15 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
     all_errors = [e for r in state.RESULTS.values() for e in r.errors]
     finding_dicts = [f.model_dump(mode="json") for f in findings]
     roadmap = _remediation_roadmap(findings)
-    incomplete = bool(all_errors)
+    # Treat hard errors and mild partial fetch warnings as an incomplete scan.
+    all_warnings = [
+        w
+        for r in state.RESULTS.values()
+        for w in ((r.summary or {}).get("warnings") or [])
+        if str(w).strip()
+    ]
+    any_partial = any(bool((r.summary or {}).get("partial")) for r in state.RESULTS.values())
+    incomplete = bool(all_errors) or any_partial or bool(all_warnings)
     grade = _risk_grade(counts, incomplete=incomplete and not findings)
 
     # CodeOps eight-pillar scorecard (feeds Markdown/HTML + the PDF optional slot).
@@ -269,6 +277,8 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
         "errors": all_errors,
         "errors_total": len(all_errors),
         "errors_truncated": False,
+        "warnings": all_warnings,
+        "partial": any_partial or bool(all_warnings),
         "overall_grade": grade.get("grade"),
         "overall_label": grade.get("label"),
         "overall_color": grade.get("color"),
@@ -278,6 +288,9 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
                 "severity_counts": counts,
                 "findings": finding_dicts,
                 "errors_total": len(all_errors),
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "partial": any_partial or bool(all_warnings),
                 "tools_run": list(state.RESULTS.keys()),
             },
             grade,
@@ -321,9 +334,23 @@ def to_markdown(rep: dict[str, Any]) -> str:
         "",
         escape_for_markdown(verdict),
         "",
-        "## Severity Overview",
-        "",
     ]
+    from .report_pdf import _incomplete_scan_plain
+
+    incomplete_notice = _incomplete_scan_plain(rep)
+    if incomplete_notice:
+        lines.extend(
+            [
+                f"**Scan incomplete — {escape_for_markdown(incomplete_notice)}**",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Severity Overview",
+            "",
+        ]
+    )
     for sev in ("critical", "high", "medium", "low", "info"):
         lines.append(f"- **{sev}**: {counts.get(sev, 0)}")
 

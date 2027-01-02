@@ -108,9 +108,11 @@ def _findings_table(findings: list[dict[str, Any]]) -> list[str]:
         return ["_No findings._", ""]
     lines = ["| Severity | Title | Path | Effort |", "|---|---|---|---|"]
     for f in findings[:25]:
+        # Escape ``|`` inside path cells so hostile paths cannot break the table.
+        path_cell = _escape_code(f.get("resource") or "").replace("|", "\\|")
         lines.append(
             f"| {_escape_md(f.get('severity'))} | {_escape_md(f.get('title'))} | "
-            f"`{_escape_code(f.get('resource') or '')}` | {_escape_md(f.get('effort') or '')} |"
+            f"`{path_cell}` | {_escape_md(f.get('effort') or '')} |"
         )
     lines.append("")
     return lines

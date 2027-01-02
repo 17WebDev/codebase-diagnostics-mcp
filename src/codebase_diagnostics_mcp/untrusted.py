@@ -129,6 +129,9 @@ def _unwrap_markers(text: str) -> str:
 def peel_untrusted_markers(value: Any) -> str:
     """Remove untrusted wrappers repeatedly until stable (handles nested reassembly)."""
     text = "" if value is None else str(value)
+    # Strip zero-width / invisible controls before peeling so they cannot hide
+    # or split marker tokens (e.g. ``[\\u200buntrusted]``).
+    text = strip_dangerous_characters(text)
     for _ in range(16):
         prev = text
         text = _unwrap_markers(text)
@@ -161,9 +164,9 @@ def clean_untrusted_text(value: Any, *, max_len: int = DEFAULT_MAX_LEN) -> str:
     else:
         text = str(value)
 
-    # Peel nested wrappers until stable before the cleaning pipeline.
-    text = peel_untrusted_markers(text)
+    # Invisible / zero-width chars first, then peel nested wrappers until stable.
     text = strip_dangerous_characters(text)
+    text = peel_untrusted_markers(text)
     text = _WHITESPACE_RE.sub(" ", text).strip()
     text = neutralize_markup(text)
     if max_len > 0 and len(text) > max_len:

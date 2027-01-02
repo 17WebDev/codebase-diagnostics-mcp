@@ -58,9 +58,12 @@ def _poisoned_variants(base: str) -> list[str]:
     ]
 
 
-def _assert_sanitized_safe(text: Any, *, allow_mark: bool = True) -> None:
-    """External strings are cleaned/neutralized; free text may keep [untrusted] fences."""
+def _assert_sanitized_safe(text: Any) -> None:
+    """External strings are cleaned/neutralized and must stay fenced in structuredContent."""
     assert isinstance(text, str)
+    assert text.startswith(UNTRUSTED_OPEN)
+    assert text.endswith(UNTRUSTED_CLOSE)
+    assert is_marked_untrusted(text)
     peeled = peel_untrusted_markers(text)
     assert "\u200b" not in peeled
     assert "\u202e" not in peeled
@@ -68,10 +71,6 @@ def _assert_sanitized_safe(text: Any, *, allow_mark: bool = True) -> None:
     assert "](https://" not in peeled
     assert "![x](" not in peeled
     assert len(peeled) <= 520
-    if not allow_mark:
-        assert not is_marked_untrusted(text)
-        assert UNTRUSTED_OPEN not in text
-        assert UNTRUSTED_CLOSE not in text
 
 
 def make_poison_transport(
@@ -303,23 +302,30 @@ def test_tools_sanitize_untrusted_external_fields(runner, poison_github) -> None
         for key in summary["top_commit_authors"]:
             _assert_sanitized_safe(key)
 
-    # Dependency names
+    # Dependency names — validated package names stay plain; free-text stays fenced.
     if "key_dependencies" in summary:
         for dep in summary["key_dependencies"]:
-            _assert_sanitized_safe(dep)
+            if is_marked_untrusted(dep):
+                _assert_sanitized_safe(dep)
+            else:
+                assert "<script" not in dep.lower()
+                assert "\u200b" not in dep
+                assert "](https://" not in dep
 
-    # Free-text resources stay fenced in structuredContent; titles/ids are server-owned.
+    # Free-text resources and IDs (often path-derived) stay fenced in structuredContent.
     for f in result["findings"]:
         if f.get("resource"):
-            _assert_sanitized_safe(f["resource"], allow_mark=True)
-            assert is_marked_untrusted(f["resource"])
+            _assert_sanitized_safe(f["resource"])
         if f.get("title"):
-            _assert_sanitized_safe(f["title"], allow_mark=False)
+            # Server-owned titles stay plain after cleaning.
+            assert isinstance(f["title"], str)
+            assert not str(f["title"]).startswith(UNTRUSTED_OPEN)
+            assert "<script" not in str(f["title"]).lower()
         if f.get("detail"):
             if f["detail"]:
-                _assert_sanitized_safe(f["detail"], allow_mark=True)
+                _assert_sanitized_safe(f["detail"])
         if f.get("id"):
-            assert not str(f["id"]).startswith(UNTRUSTED_OPEN)
+            _assert_sanitized_safe(f["id"])
 
     blob = json.dumps(structured) + "\n" + text
     _assert_no_raw_poison(blob, poison_github)
@@ -645,45 +651,41 @@ def test_walk_all_tool_outputs_for_unmarked_poison(monkeypatch: pytest.MonkeyPat
             "ref",
         ):
             if summary.get(key) is not None and isinstance(summary.get(key), str):
-                _assert_sanitized_safe(summary[key], allow_mark=True)
-                assert is_marked_untrusted(summary[key])
+                _assert_sanitized_safe(summary[key])
         if summary.get("full_name") is not None and isinstance(summary.get("full_name"), str):
-            # Validated owner/repo stays plain.
-            _assert_sanitized_safe(summary["full_name"], allow_mark=False)
-            assert summary["full_name"] == "acme/widgets" or summary["full_name"] == "(invalid-repository)"
+            # Validated owner/repo stays plain (not free text).
+            assert summary["full_name"] in {"acme/widgets", "(invalid-repository)"}
+            assert not is_marked_untrusted(summary["full_name"])
         if isinstance(summary.get("top_level_dirs"), dict):
             for k in summary["top_level_dirs"]:
-                _assert_sanitized_safe(k, allow_mark=True)
-                assert is_marked_untrusted(k)
+                _assert_sanitized_safe(k)
         if isinstance(summary.get("languages"), dict):
             for k in summary["languages"]:
-                _assert_sanitized_safe(k, allow_mark=True)
-                assert is_marked_untrusted(k)
+                _assert_sanitized_safe(k)
         if isinstance(summary.get("top_commit_authors"), dict):
             for k in summary["top_commit_authors"]:
-                _assert_sanitized_safe(k, allow_mark=True)
-                assert is_marked_untrusted(k)
+                _assert_sanitized_safe(k)
         if isinstance(summary.get("topics"), list):
             for t in summary["topics"]:
-                _assert_sanitized_safe(t, allow_mark=True)
-                assert is_marked_untrusted(t)
+                _assert_sanitized_safe(t)
         if isinstance(summary.get("key_dependencies"), list):
             for d in summary["key_dependencies"]:
-                _assert_sanitized_safe(d, allow_mark=True)
-                # Normal package names stay plain; toxic ones stay fenced.
+                # Normal package names stay plain; toxic free-text stays fenced.
                 if d.startswith("pkg-") or d == "react":
                     assert not is_marked_untrusted(d)
+                    assert "<script" not in d.lower()
+                else:
+                    _assert_sanitized_safe(d)
         if isinstance(summary.get("test_directories"), list):
             for d in summary["test_directories"]:
-                _assert_sanitized_safe(d, allow_mark=True)
-                assert is_marked_untrusted(d)
+                _assert_sanitized_safe(d)
         # Report inventory license
         rep = summary.get("report") if isinstance(summary.get("report"), dict) else None
         if rep and isinstance(rep.get("inventory"), dict):
             lic = rep["inventory"].get("license")
             if lic is not None:
                 _assert_sanitized_safe(str(lic))
-                assert "<script" not in str(lic).lower()
+                assert "<script" not in peel_untrusted_markers(str(lic)).lower()
 
 
 def test_neutralize_imitation_markers_case_and_spaces() -> None:

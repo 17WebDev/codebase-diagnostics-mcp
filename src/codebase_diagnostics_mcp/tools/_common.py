@@ -417,11 +417,12 @@ def finding(
         get_help=get_help,
     )
     return Finding(
-        # Server-owned identifiers / titles stay plain after cleaning.
-        id=sanitize_untrusted(fid, max_len=256, mark=False),
+        # Finding IDs often embed repo paths (e.g. bloat:<path>) — always fence.
+        id=sanitize_untrusted(fid, max_len=256, mark=True),
         tool=tool,
         category=category,
         severity=severity,
+        # Titles are server-owned templates; keep plain after cleaning.
         title=sanitize_untrusted(title, mark=False),
         # Detail may embed GitHub text — fence it.
         detail=sanitize_untrusted(detail, mark=True) if detail else "",
