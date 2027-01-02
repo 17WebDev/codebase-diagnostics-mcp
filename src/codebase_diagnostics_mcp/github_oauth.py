@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from .attribution import LEAD_SOURCE_GITHUB_OAUTH, LeadAttribution
+from .attribution import LEAD_SOURCE_HOSTED_OAUTH, LeadAttribution
 from .oauth import (
     OAUTH_LEAD_SOURCE,
     build_authorize_redirect,
@@ -436,18 +436,35 @@ def github_lead_payload(
     github_login: str = "",
     attribution: LeadAttribution | None = None,
 ) -> dict[str, Any]:
+    """CRM body for hosted GitHub OAuth sign-in.
+
+    ``lead_source`` must be CRM-allowlisted ``hosted-oauth`` (not ``github-oauth``).
+    Path identity goes in ``signup_source_detail`` / notes as ``GitHub OAuth``.
+    """
     payload = oauth_lead_payload(
         email,
         company,
         attribution=attribution,
-        lead_source=LEAD_SOURCE_GITHUB_OAUTH,
+        lead_source=LEAD_SOURCE_HOSTED_OAUTH,
+        signup_path="GitHub OAuth",
     )
     notes = str(payload.get("notes") or "")
     extra = f"GitHub OAuth login={github_login}." if github_login else "GitHub OAuth sign-in."
     payload["notes"] = f"{notes} {extra}".strip()
     payload["source"] = OAUTH_LEAD_SOURCE
-    # Force github lead_source even if oauth_lead_payload already set it.
-    payload["lead_source"] = LEAD_SOURCE_GITHUB_OAUTH
+    # CRM allowlist rejects ``github-oauth``; use hosted-oauth like AWS email OAuth.
+    payload["lead_source"] = LEAD_SOURCE_HOSTED_OAUTH
+    client_name = ""
+    if attribution is not None:
+        client_name = str(getattr(attribution, "client_name", "") or "").strip()
+    detail_parts = ["GitHub OAuth"]
+    if github_login:
+        detail_parts.append(f"login={github_login}")
+    if client_name:
+        detail_parts.append(f"client_name={client_name}")
+    payload["signup_source_detail"] = "; ".join(detail_parts)[:2000]
+    # Omit signup_source so CRM can infer Claude Directory / ChatGPT from client_name.
+    payload.pop("signup_source", None)
     if github_login:
         payload["github_login"] = github_login
     return payload

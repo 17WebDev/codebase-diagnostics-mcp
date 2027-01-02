@@ -49,8 +49,12 @@ def test_blank_webhook_defaults_to_ost_crm(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_non_https_webhook_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp import registration
+
     monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://evil.example/leads")
     assert resolve_lead_webhook_url() is None
+    # registration.crm_webhook_url must not fall back to production.
+    assert registration.crm_webhook_url() is None
 
 
 def test_retry_enqueued_for_503_not_for_400() -> None:

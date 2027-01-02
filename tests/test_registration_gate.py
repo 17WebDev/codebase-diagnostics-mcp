@@ -147,7 +147,8 @@ def test_register_tool_success_and_unlocks(lead_server) -> None:
     assert payload.get("mcp_product") == "Codebase Diagnostics"
     assert payload.get("source") == "Codebase Diagnostics MCP"
     assert payload.get("lead_source") == "pypi-local-cli"
-    assert payload.get("signup_source") == "local"
+    assert payload.get("signup_source") == "PyPI"
+    assert "local" in str(payload.get("signup_source_detail") or "")
     assert payload.get("package_version")
     assert payload.get("idempotency_key")
     # Tools unlock after register (may still fail GitHub — but not registration).
@@ -239,4 +240,55 @@ def test_bridge_runtime_payload_lead_source(lead_server) -> None:
     assert Handler.requests
     payload = Handler.requests[0]["payload"]
     assert payload.get("lead_source") == "pypi-hosted-bridge"
-    assert payload.get("signup_source") == "pypi-cli"
+    assert payload.get("signup_source") == "PyPI"
+    assert "default-pypi" in str(payload.get("signup_source_detail") or "")
+
+
+def test_crm_webhook_url_refuses_non_https_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import INTENDED_LEAD_WEBHOOK_URL
+
+    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    assert registration.crm_webhook_url() == INTENDED_LEAD_WEBHOOK_URL
+
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://evil.example/leads")
+    assert registration.crm_webhook_url() is None
+    result = registration.submit_lead(
+        email="ops@oneseventech.com",
+        company="OneSeven",
+    )
+    assert result["ok"] is False
+    assert result["status"] == "rejected"
+    assert "HTTPS" in str(result.get("error") or "")
+
+
+def test_crm_409_conflict_counts_as_registered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    set_local_runtime(True)
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_CONFIG_DIR", str(tmp_path))
+
+    class Resp:
+        status_code = 409
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            return Resp()
+
+    monkeypatch.setattr(registration.httpx, "Client", FakeClient)
+    monkeypatch.setattr(
+        registration, "crm_webhook_url", lambda: "https://127.0.0.1:9/api/public/leads"
+    )
+    result = registration.submit_lead(email="ops@oneseventech.com", company="OneSeven")
+    assert result["ok"] is True
+    assert result["status"] == "registered"
+    assert result.get("http_status") == 409
+    assert registration.is_unlocked()

@@ -39,13 +39,14 @@ from . import oauth
 from .attribution import (
     CRM_LEAD_CATEGORY,
     CRM_PRODUCT,
+    CRM_SIGNUP_SOURCE_PYPI,
     LEAD_SOURCE_PYPI_HOSTED_BRIDGE,
     LEAD_SOURCE_PYPI_LOCAL_CLI,
     crm_attribution_fields,
     crm_idempotency_key,
     merge_crm_attribution,
 )
-from .lead_delivery import INTENDED_LEAD_WEBHOOK_URL, resolve_lead_webhook_url
+from .lead_delivery import resolve_lead_webhook_url
 from .token_store import DIR_MODE, FILE_MODE, default_config_dir, ensure_secure_dir
 
 logger = logging.getLogger(__name__)
@@ -405,18 +406,15 @@ def _runtime_lead_source() -> str:
 
 
 def _signup_source_fields(*, client_name: str | None = None) -> tuple[str, str]:
-    """Return (signup_source, signup_source_detail) for CRM."""
-    detail = (client_name or current_client_name() or "").strip()
-    if is_local_runtime():
-        signup_source = "local"
-        if not detail:
-            detail = "local"
-    else:
-        signup_source = "pypi-cli"
-        if not detail:
-            detail = "pypi-cli"
-    # Prefer recognizable MCP host names as detail when present.
-    lowered = detail.lower()
+    """Return (signup_source, signup_source_detail) for CRM.
+
+    ``signup_source`` must be an exact CRM Signup Source label (e.g. ``PyPI``).
+    Path identity lives in ``signup_source_detail`` so testers can tell default
+    PyPI vs ``--local`` apart even when both map to PyPI in the CRM select.
+    """
+    raw_client = (client_name or current_client_name() or "").strip()
+    client_label = raw_client
+    lowered = raw_client.lower()
     for marker, label in (
         ("claude", "Claude"),
         ("cursor", "Cursor"),
@@ -427,9 +425,13 @@ def _signup_source_fields(*, client_name: str | None = None) -> tuple[str, str]:
         ("visual studio code", "VS Code"),
     ):
         if marker in lowered:
-            detail = label
+            client_label = label
             break
-    return signup_source, detail[:128]
+    path_detail = "local" if is_local_runtime() else "default-pypi"
+    detail = path_detail
+    if client_label:
+        detail = f"{path_detail}; client_name={client_label}"
+    return CRM_SIGNUP_SOURCE_PYPI, detail[:2000]
 
 
 def build_crm_payload(
@@ -663,12 +665,26 @@ def _http_status_retryable(status: int) -> bool:
     return status in RETRYABLE_HTTP_STATUSES or status >= 500
 
 
-def crm_webhook_url() -> str:
-    """HTTPS CRM URL (env override or production default)."""
+def crm_webhook_url() -> str | None:
+    """HTTPS CRM URL (env override or production default).
+
+    Returns ``None`` when ``ONESEVEN_LEAD_WEBHOOK_URL`` is set to a non-HTTPS
+    value — never fall back to production in that case.
+    """
     url = resolve_lead_webhook_url()
     if url:
         return url
-    return INTENDED_LEAD_WEBHOOK_URL
+    raw = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL")
+    if raw is not None and str(raw).strip():
+        logger.warning(
+            "Lead webhook override rejected (must use HTTPS); skipping CRM delivery. "
+            "Unset ONESEVEN_LEAD_WEBHOOK_URL to use the production endpoint."
+        )
+        return None
+    # Unset/blank already resolved to the intended HTTPS default; None here is
+    # defensive only (e.g. if INTENDED_LEAD_WEBHOOK_URL were ever non-HTTPS).
+    logger.warning("Lead webhook URL unresolved; skipping CRM delivery.")
+    return None
 
 
 def submit_lead(
@@ -690,7 +706,23 @@ def submit_lead(
     company_n = company.strip()
     name_n = (name or "").strip() or None
     ver = package_version()
-    endpoint = (url or "").strip() or crm_webhook_url()
+    explicit = (url or "").strip()
+    endpoint = explicit or crm_webhook_url()
+    if not endpoint:
+        payload = build_crm_payload(
+            email=email_n,
+            company=company_n,
+            idempotency_key=idempotency_key or secrets.token_urlsafe(18),
+            version=ver,
+            name=name_n,
+            client_name=client_name,
+        )
+        return {
+            "ok": False,
+            "status": "rejected",
+            "error": "Lead webhook URL must use HTTPS (non-HTTPS override refused).",
+            "payload": payload,
+        }
 
     with registration_submit_lock() as got_lock:
         existing = get_registration()
@@ -842,15 +874,34 @@ def _submit_lead_http(
             }
 
         if http_status == 409:
-            new_key = secrets.token_urlsafe(18)
-            return submit_lead(
+            # Idempotent success: CRM already has this lead (duplicate email /
+            # idempotency). Do not re-enter submit_lead while holding the lock.
+            logger.info(
+                "CRM returned 409 Conflict for %s; treating as already registered.",
+                email_n,
+            )
+            _save_info(
+                status=STATUS_REGISTERED,
                 email=email_n,
                 company=company_n,
-                idempotency_key=new_key,
-                url=endpoint,
-                timeout=timeout,
-                name=name_n or None,
+                idempotency_key=key,
+                package_ver=ver,
+                submitted_at=info.submitted_at or now,
+                confirmed_at=time.time(),
+                last_attempt_at=time.time(),
+                attempt_count=attempt,
+                name=name_n,
+                signup_source=str(payload.get("signup_source") or ""),
+                signup_source_detail=str(payload.get("signup_source_detail") or ""),
+                lead_source=str(payload.get("lead_source") or ""),
+                payload=payload,
             )
+            return {
+                "ok": True,
+                "status": STATUS_REGISTERED,
+                "http_status": 409,
+                "payload": payload,
+            }
 
         if _http_status_retryable(http_status):
             err = f"HTTP {http_status}"

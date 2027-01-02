@@ -42,11 +42,13 @@ Sign in when prompted (work email + company, or GitHub). Hosted OAuth / GitHub u
 
 ### PyPI CLI (default: local tools + in-chat registration)
 
-With no flags, the CLI runs a local stdio MCP server. Before any diagnostic tool (including demos), register once in chat:
+With no flags, the CLI runs a **local** stdio MCP server (tools execute on your machine — not the hosted bridge). Before any diagnostic tool (including demos), register once in chat:
 
 1. The model asks for your **email** and **company**.
 2. It calls the `register` tool (MCP elicitation is used when the client supports it).
 3. Tools unlock on this machine. Registration is stored locally and POSTed to the OneSeven CRM (retries in the background if the network fails). Existing hosted OAuth tokens also count as registered (no duplicate lead).
+
+Because tools run locally, **private repositories need your own GitHub token** (`GITHUB_TOKEN` / `GH_TOKEN`, or pass `token` on each tool call). Public repos work without a token (subject to GitHub rate limits).
 
 ```bash
 uvx codebase-diagnostics-mcp
@@ -63,7 +65,10 @@ Stdio client config example (Cursor / Claude Desktop):
   "mcpServers": {
     "codebase-diagnostics": {
       "command": "uvx",
-      "args": ["codebase-diagnostics-mcp"]
+      "args": ["codebase-diagnostics-mcp"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_xxx"
+      }
     }
   }
 }
@@ -73,7 +78,7 @@ Optional legacy remote OAuth bridge: `CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE=1` (plu
 
 ## Offline local (`--local`)
 
-Same registration-gated local stdio server. Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`.
+Same registration-gated local stdio server as the default path. Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN` (required for private repos).
 
 ```bash
 GITHUB_TOKEN=ghp_xxx codebase-diagnostics-mcp --local
