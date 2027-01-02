@@ -1,0 +1,242 @@
+"""In-chat registration gate: all tools gated; register tool; CRM payload (mocked)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from mcp.types import CallToolResult, TextContent
+
+from codebase_diagnostics_mcp import registration, state
+from codebase_diagnostics_mcp.registration import (
+    COMPANY_ENV,
+    EMAIL_ENV,
+    REGISTER_FIRST_MESSAGE,
+    clear_state_for_tests,
+    is_unlocked,
+    set_bridge_runtime,
+    set_local_runtime,
+)
+from codebase_diagnostics_mcp.server import mcp
+import codebase_diagnostics_mcp.server as server_mod
+
+
+DIAGNOSTIC_TOOLS = (
+    "audit_codebase_health",
+    "assess_technical_debt",
+    "run_tech_due_diligence",
+    "assess_refactor_vs_rebuild",
+    "assess_qa_testing_maturity",
+    "measure_dora_velocity",
+    "inventory_tech_stack",
+    "run_full_codebase_audit",
+    "generate_executive_report",
+)
+
+
+@pytest.fixture(autouse=True)
+def _iso(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv(EMAIL_ENV, raising=False)
+    monkeypatch.delenv(COMPANY_ENV, raising=False)
+    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE", raising=False)
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    clear_state_for_tests()
+    set_local_runtime(False)
+    set_bridge_runtime(False)
+    state.drop_session(state.DEFAULT_SESSION_KEY)
+    state.set_current_session(state.DEFAULT_SESSION_KEY)
+    server_mod.restore_register_tool()
+    yield
+    clear_state_for_tests()
+    set_local_runtime(False)
+    set_bridge_runtime(False)
+    server_mod.restore_register_tool()
+
+
+def _call(name: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
+    result = asyncio.run(mcp.call_tool(name, arguments or {}))
+    assert isinstance(result, CallToolResult)
+    return result
+
+
+def _text(result: CallToolResult) -> str:
+    return " ".join(
+        c.text for c in (result.content or []) if isinstance(c, TextContent)
+    )
+
+
+@pytest.fixture
+def lead_server(monkeypatch: pytest.MonkeyPatch):
+    class Handler(BaseHTTPRequestHandler):
+        requests: list[dict[str, Any]] = []
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            type(self).requests.append({"path": self.path, "payload": payload})
+            body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):  # noqa: A003
+            return
+
+    Handler.requests = []
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/public/leads"
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", url)
+    # http localhost is allowed by registration submit; resolve_lead_webhook requires https.
+    # Force submit_lead to use the test URL via monkeypatch on crm_webhook_url.
+    monkeypatch.setattr(registration, "crm_webhook_url", lambda: url)
+    yield httpd, url, Handler
+    httpd.shutdown()
+
+
+@pytest.mark.parametrize("runtime", ["local", "bridge"])
+def test_all_nine_tools_gated_both_modes(runtime: str) -> None:
+    if runtime == "local":
+        set_local_runtime(True)
+    else:
+        set_bridge_runtime(True)
+    for name in DIAGNOSTIC_TOOLS:
+        args: dict[str, Any] = {"owner": "o", "repo": "r"}
+        if name == "generate_executive_report":
+            args = {"owner": "o", "repo": "r"}
+        text = _text(_call(name, args))
+        lower = text.lower()
+        assert "registration required" in lower
+        assert "register" in lower
+        assert "oneseventech.com" in lower
+
+
+def test_register_first_message_is_complete() -> None:
+    assert "Registration required" in REGISTER_FIRST_MESSAGE
+    assert "register" in REGISTER_FIRST_MESSAGE
+    assert "Ask the user" in REGISTER_FIRST_MESSAGE
+    assert len(REGISTER_FIRST_MESSAGE) > 200
+
+
+def test_register_tool_success_and_unlocks(lead_server) -> None:
+    set_local_runtime(True)
+    result = _call(
+        "register",
+        {"email": "ops@oneseventech.com", "company": "OneSeven", "name": "Ada"},
+    )
+    assert result.isError is False
+    text = _text(result).lower()
+    assert "registered" in text or "next" in text
+    assert is_unlocked()
+    _httpd, _url, Handler = lead_server
+    assert Handler.requests
+    payload = Handler.requests[0]["payload"]
+    assert payload.get("name") == "Ada"
+    assert payload.get("product") == "codebase-diagnostics"
+    assert payload.get("mcp_product") == "Codebase Diagnostics"
+    assert payload.get("source") == "Codebase Diagnostics MCP"
+    assert payload.get("lead_source") == "pypi-local-cli"
+    assert payload.get("signup_source") == "local"
+    assert payload.get("package_version")
+    assert payload.get("idempotency_key")
+    # Tools unlock after register (may still fail GitHub — but not registration).
+    demo = _call("audit_codebase_health", {"owner": "o", "repo": "r"})
+    assert "registration required" not in _text(demo).lower()
+
+
+def test_register_tool_rejects_disposable() -> None:
+    set_local_runtime(True)
+    result = _call("register", {"email": "temp@mailinator.com", "company": "Acme"})
+    assert result.isError is True
+    text = _text(result).lower()
+    assert "disposable" in text
+    assert "ask the user" in text or "different" in text
+    assert is_unlocked() is False
+
+
+def test_register_tool_retry_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_local_runtime(True)
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            raise ConnectionError("down")
+
+    monkeypatch.setattr(registration.httpx, "Client", FakeClient)
+    monkeypatch.setattr(
+        registration, "crm_webhook_url", lambda: "https://127.0.0.1:9/api/public/leads"
+    )
+    result = _call("register", {"email": "ops@oneseventech.com", "company": "OneSeven"})
+    assert result.isError is False
+    assert is_unlocked()
+    text = _text(result).lower()
+    assert "sync" in text or "retry" in text or "network" in text
+
+
+def test_oauth_tokens_count_as_registered(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_local_runtime(True)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_CONFIG_DIR", str(cfg))
+    token_path = cfg / "oauth-tokens.json"
+    token_path.write_text(
+        json.dumps({"tokens": {"access_token": "tok_abc", "token_type": "bearer"}}),
+        encoding="utf-8",
+    )
+    assert is_unlocked()
+    text = _text(_call("audit_codebase_health", {"owner": "o", "repo": "r"}))
+    assert "registration required" not in text.lower()
+
+
+def test_hosted_http_removes_register_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_KEY_SECRET", "test-secret-for-hosted-http-register")
+    with patch.object(server_mod.oauth, "ensure_oauth_signing_configured"):
+        with patch.object(server_mod, "anyio") as mock_anyio:
+            mock_anyio.run.side_effect = lambda *_a, **_k: None
+            server_mod._run_http_server(host="127.0.0.1", port=9)
+    tools = asyncio.run(mcp.list_tools())
+    names = {t.name for t in tools}
+    assert "register" not in names
+    server_mod.restore_register_tool()
+    tools2 = asyncio.run(mcp.list_tools())
+    assert "register" in {t.name for t in tools2}
+
+
+def test_default_webhook_url_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.lead_delivery import (
+        INTENDED_LEAD_WEBHOOK_URL,
+        resolve_lead_webhook_url,
+    )
+
+    monkeypatch.delenv("ONESEVEN_LEAD_WEBHOOK_URL", raising=False)
+    assert resolve_lead_webhook_url() == INTENDED_LEAD_WEBHOOK_URL
+
+
+def test_bridge_runtime_payload_lead_source(lead_server) -> None:
+    set_bridge_runtime(True)
+    result = _call("register", {"email": "ops@oneseventech.com", "company": "OneSeven"})
+    assert result.isError is False
+    _httpd, _url, Handler = lead_server
+    assert Handler.requests
+    payload = Handler.requests[0]["payload"]
+    assert payload.get("lead_source") == "pypi-hosted-bridge"
+    assert payload.get("signup_source") == "pypi-cli"

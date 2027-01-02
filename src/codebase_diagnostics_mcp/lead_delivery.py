@@ -26,7 +26,8 @@ from .security import WEBHOOK_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 
-# Documented production destination — never used as an implicit fallback.
+# Default production CRM destination used when ONESEVEN_LEAD_WEBHOOK_URL is unset
+# so local / PyPI installs still deliver leads (env override still wins).
 INTENDED_LEAD_WEBHOOK_URL = "https://ost-crm.onrender.com/api/public/leads"
 # Back-compat alias used by docs/tests that still reference the old name.
 DEFAULT_LEAD_WEBHOOK_URL = INTENDED_LEAD_WEBHOOK_URL
@@ -36,8 +37,6 @@ MAX_LEAD_RETRY_QUEUE = 64
 MAX_RETRY_AFTER_SECONDS = 60.0
 BASE_RETRY_BACKOFF_SECONDS = 2.0
 
-_warned_missing_webhook = False
-_warn_lock = threading.Lock()
 _retry_lock = threading.Lock()
 _retry_worker_started = False
 
@@ -65,33 +64,25 @@ _retry_queue: list[LeadRetryJob] = []
 
 
 def reset_lead_delivery_for_tests() -> None:
-    """Clear retry queue and missing-URL warning latch (tests only)."""
-    global _warned_missing_webhook, _retry_worker_started
-    with _warn_lock:
-        _warned_missing_webhook = False
+    """Clear retry queue (tests only)."""
+    global _retry_worker_started
     with _retry_lock:
         _retry_queue.clear()
         _retry_worker_started = False
 
 
 def resolve_lead_webhook_url() -> str | None:
-    """Return a configured HTTPS webhook URL, or None when unset/blank.
+    """Return an HTTPS webhook URL.
 
-    Production must set ``ONESEVEN_LEAD_WEBHOOK_URL`` explicitly. Unset or blank
-    values send nothing (no live CRM fallback).
+    Uses ``ONESEVEN_LEAD_WEBHOOK_URL`` when set; otherwise defaults to
+    ``INTENDED_LEAD_WEBHOOK_URL`` so local and PyPI installs deliver leads.
+    Non-HTTPS values are rejected (return None).
     """
-    global _warned_missing_webhook
     raw = os.environ.get("ONESEVEN_LEAD_WEBHOOK_URL")
     if raw is None or not str(raw).strip():
-        with _warn_lock:
-            if not _warned_missing_webhook:
-                _warned_missing_webhook = True
-                logger.warning(
-                    "lead_webhook_unconfigured event_id=%s detail=ONESEVEN_LEAD_WEBHOOK_URL_unset_or_blank",
-                    new_event_id(),
-                )
-        return None
-    url = str(raw).strip()
+        url = INTENDED_LEAD_WEBHOOK_URL
+    else:
+        url = str(raw).strip()
     if not url.startswith("https://"):
         return None
     return url

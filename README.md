@@ -38,17 +38,23 @@ Point a remote MCP client (Claude, ChatGPT, Cursor, etc.) at:
 https://codebase-diagnostics-mcp.onrender.com/mcp
 ```
 
-Sign in when prompted (work email + company, or GitHub). Then pass `owner` / `repo` (and optional `ref` / read-only `token`) to the tools.
+Sign in when prompted (work email + company, or GitHub). Hosted OAuth / GitHub users are already registered — no in-chat `register` step. Then pass `owner` / `repo` (and optional `ref` / read-only `token`) to the tools.
 
-### PyPI CLI (default: hosted OAuth bridge)
+### PyPI CLI (default: local tools + in-chat registration)
 
-With no flags, the CLI speaks MCP on stdio and proxies to the hosted endpoint after OAuth:
+With no flags, the CLI runs a local stdio MCP server. Before any diagnostic tool (including demos), register once in chat:
+
+1. The model asks for your **email** and **company**.
+2. It calls the `register` tool (MCP elicitation is used when the client supports it).
+3. Tools unlock on this machine. Registration is stored locally and POSTed to the OneSeven CRM (retries in the background if the network fails). Existing hosted OAuth tokens also count as registered (no duplicate lead).
 
 ```bash
 uvx codebase-diagnostics-mcp
 # or
 pip install codebase-diagnostics-mcp && codebase-diagnostics-mcp
 ```
+
+Terminal fallback: `uvx codebase-diagnostics-mcp register --email you@company.com --company Acme` (or set `CODEBASE_DIAGNOSTICS_EMAIL` / `CODEBASE_DIAGNOSTICS_COMPANY`).
 
 Stdio client config example (Cursor / Claude Desktop):
 
@@ -63,11 +69,11 @@ Stdio client config example (Cursor / Claude Desktop):
 }
 ```
 
-Optional override: `CODEBASE_DIAGNOSTICS_REMOTE_URL` or `--remote-url`.
+Optional legacy remote OAuth bridge: `CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE=1` (plus `CODEBASE_DIAGNOSTICS_REMOTE_URL` / `--remote-url`).
 
 ## Offline local (`--local`)
 
-Run the MCP server on your machine (no OneSeven network calls for the MCP session itself). Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`.
+Same registration-gated local stdio server. Pass a read-only GitHub token via tool argument `token`, or set `GITHUB_TOKEN` / `GH_TOKEN`.
 
 ```bash
 GITHUB_TOKEN=ghp_xxx codebase-diagnostics-mcp --local
@@ -88,6 +94,10 @@ CODEBASE_DIAGNOSTICS_LOCAL=1 codebase-diagnostics-mcp
   }
 }
 ```
+
+## Privacy (registration)
+
+OneSeven Tech receives email, company, optional name, package version, product (`codebase-diagnostics`), and signup source so we can follow up — never GitHub tokens, repository contents, or findings. See the [Privacy Policy](https://www.oneseventech.com/privacy-policy).
 
 ## License
 

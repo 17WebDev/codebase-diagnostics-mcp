@@ -241,13 +241,18 @@ def test_run_local_stdio_clears_remote_mode_unless_forced(monkeypatch: pytest.Mo
     run.assert_called_once_with()
 
 
-def test_run_hosted_bridge_maps_bridge_error_to_exit():
+def test_run_hosted_bridge_falls_back_to_local_on_bridge_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from codebase_diagnostics_mcp.hosted_bridge import BridgeError
 
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE", "1")
     with patch("anyio.run", side_effect=BridgeError("boom")):
-        with pytest.raises(SystemExit) as ei:
-            server_mod._run_hosted_bridge("https://codebase-diagnostics-mcp.onrender.com/mcp")
-    assert ei.value.code == 1
+        with patch.object(server_mod.mcp, "run") as run:
+            server_mod._run_hosted_bridge(
+                "https://codebase-diagnostics-mcp.onrender.com/mcp"
+            )
+    run.assert_called_once_with()
 
 
 def test_cli_config_is_frozen():

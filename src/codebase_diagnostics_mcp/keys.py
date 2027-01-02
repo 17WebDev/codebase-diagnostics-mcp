@@ -66,17 +66,23 @@ LEAD_PAYLOAD_ALLOWED_KEYS = frozenset(
     {
         "email",
         "company",
+        "name",
         "source",
         "page",
         "notes",
         "lead_source",
         "email_type",
+        "email_domain_type",
         "idempotency_key",
         "is_internal_test",
         "product",
+        "mcp_product",
         "lead_category",
         "package_version",
         "client_name",
+        "signup_source",
+        "signup_source_detail",
+        "tags",
     }
 )
 

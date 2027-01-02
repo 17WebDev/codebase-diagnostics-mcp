@@ -2,10 +2,12 @@
 
 Modes
 -----
-* **hosted_bridge** (default for PyPI / ``uvx``): speak MCP on stdio and proxy
-  to the hosted Streamable HTTP server with OAuth 2.1 (lead capture).
-* **local**: run the offline FastMCP stdio server (no OneSeven network calls).
-* **http_server**: run the hosted Streamable HTTP server (Render / Docker).
+* **hosted_bridge** (default for PyPI / ``uvx``): local FastMCP on stdio with
+  in-chat registration gate (CRM lead delivery). Optional
+  ``CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE=1`` restores the remote OAuth bridge.
+* **local**: same gated offline FastMCP stdio server.
+* **http_server**: hosted Streamable HTTP server (Render / Docker; OAuth leads).
+* **register**: interactive / env-based CLI registration to the CRM.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ class RunMode(str, Enum):
     HOSTED_BRIDGE = "hosted_bridge"
     LOCAL = "local"
     HTTP_SERVER = "http_server"
+    REGISTER = "register"
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,8 @@ class CliConfig:
     port: int
     local: bool
     transport: str
+    email: str | None = None
+    company: str | None = None
 
 
 def _env_flag(environ: Mapping[str, str], name: str) -> bool:
@@ -59,16 +64,24 @@ def build_parser() -> argparse.ArgumentParser:
         prog="codebase-diagnostics-mcp",
         description=(
             "OneSeven Tech Codebase Diagnostics MCP. "
-            "By default connects to the hosted MCP server with OAuth; "
-            "use --local for an offline stdio server."
+            "By default runs a local stdio server with in-chat registration; "
+            "use --local for the same offline path; use streamable-http for "
+            "the hosted OAuth server."
         ),
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["register"],
+        default=None,
+        help="Optional: `register` to submit email+company from the terminal.",
     )
     parser.add_argument(
         "--local",
         action="store_true",
         help=(
-            "Run the offline local stdio MCP server (no network calls to "
-            f"OneSeven Tech). Also enabled by {LOCAL_ENV}=1."
+            "Run the offline local stdio MCP server with registration gate. "
+            f"Also enabled by {LOCAL_ENV}=1."
         ),
     )
     parser.add_argument(
@@ -76,8 +89,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["stdio", "streamable-http"],
         default=None,
         help=(
-            "stdio: client-facing stdio (default CLI path — hosted bridge unless "
-            "--local). streamable-http: run the hosted HTTP server "
+            "stdio: client-facing stdio (default CLI path — registration-gated "
+            "local tools unless CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE=1). "
+            "streamable-http: run the hosted HTTP server "
             f"(Render/Docker; also via {TRANSPORT_ENV}=streamable-http)."
         ),
     )
@@ -85,7 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--remote-url",
         default=None,
         help=(
-            "Hosted MCP endpoint for the default OAuth bridge "
+            "Hosted MCP endpoint for optional "
+            "CODEBASE_DIAGNOSTICS_HOSTED_BRIDGE=1 "
             f"(default: {DEFAULT_REMOTE_URL}; override with {REMOTE_URL_ENV})."
         ),
     )
@@ -100,6 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bind port for streamable-http (default: PORT env or 8000).",
     )
+    parser.add_argument(
+        "--email",
+        default=None,
+        help="Email for `register` / env pre-registration (CODEBASE_DIAGNOSTICS_EMAIL).",
+    )
+    parser.add_argument(
+        "--company",
+        default=None,
+        help="Company for `register` / env pre-registration (CODEBASE_DIAGNOSTICS_COMPANY).",
+    )
     return parser
 
 
@@ -108,14 +133,19 @@ def resolve_mode(
     local: bool,
     transport: str,
     environ: Mapping[str, str] | None = None,
+    command: str | None = None,
 ) -> RunMode:
     """Resolve run mode from flags and environment.
 
     Precedence:
-    1. ``streamable-http`` transport (explicit flag or ``MCP_TRANSPORT``) → HTTP server
-    2. ``--local`` / ``CODEBASE_DIAGNOSTICS_LOCAL`` → offline local stdio server
-    3. Otherwise → hosted OAuth stdio bridge
+    1. ``register`` command → interactive / env registration
+    2. ``streamable-http`` transport → HTTP server
+    3. ``--local`` / ``CODEBASE_DIAGNOSTICS_LOCAL`` → offline local stdio server
+    4. Otherwise → default stdio path (registration-gated local tools)
     """
+    if (command or "").strip().lower() == "register":
+        return RunMode.REGISTER
+
     env = os.environ if environ is None else environ
     transport_value = (transport or "").strip().lower()
     if not transport_value:
@@ -145,7 +175,12 @@ def parse_args(
         transport = str(env.get(TRANSPORT_ENV, "stdio")).strip() or "stdio"
 
     local = bool(args.local) or _env_flag(env, LOCAL_ENV)
-    mode = resolve_mode(local=local, transport=transport, environ=env)
+    mode = resolve_mode(
+        local=local,
+        transport=transport,
+        environ=env,
+        command=getattr(args, "command", None),
+    )
 
     remote_url = (args.remote_url or "").strip() or default_remote_url(env)
     host = args.host if args.host is not None else str(env.get("MCP_HOST", "0.0.0.0"))
@@ -154,6 +189,9 @@ def parse_args(
     else:
         port = int(str(env.get("PORT", "8000")).strip() or "8000")
 
+    email = (args.email or "").strip() or None
+    company = (args.company or "").strip() or None
+
     return CliConfig(
         mode=mode,
         remote_url=remote_url,
@@ -161,4 +199,6 @@ def parse_args(
         port=port,
         local=local,
         transport=transport,
+        email=email,
+        company=company,
     )

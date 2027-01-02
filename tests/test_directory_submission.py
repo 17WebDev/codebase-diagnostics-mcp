@@ -7,6 +7,7 @@ import asyncio
 from codebase_diagnostics_mcp.server import TOOL_TITLES, mcp, tool_annotations_for
 
 EXPECTED_TITLES = {
+    "register": "Register with OneSeven Tech",
     "audit_codebase_health": "Codebase Audit & Legacy Review",
     "assess_technical_debt": "Technical Debt Assessment",
     "run_tech_due_diligence": "Tech Due Diligence",
@@ -20,6 +21,7 @@ EXPECTED_TITLES = {
 
 # (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
 EXPECTED_HINTS = {
+    "register": (False, False, True, True),
     "audit_codebase_health": (True, False, True, True),
     "assess_technical_debt": (True, False, True, True),
     "run_tech_due_diligence": (True, False, True, True),
@@ -64,7 +66,7 @@ def test_tools_list_includes_non_empty_titles() -> None:
         assert isinstance(dumped.get("title"), str) and dumped["title"].strip()
         annotations = dumped.get("annotations") or {}
         assert annotations.get("title") == expected_title, f"{name}: annotations.title missing/wrong"
-        if name == "generate_executive_report":
+        if name in {"generate_executive_report", "register"}:
             assert annotations.get("readOnlyHint") is False, f"{name}: readOnlyHint must be False"
         else:
             assert annotations.get("readOnlyHint") is True, f"{name}: readOnlyHint must stay True"
