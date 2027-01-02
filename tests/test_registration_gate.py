@@ -388,7 +388,7 @@ def test_pending_retry_non_https_keeps_pending(
         email=email,
         company=company,
         idempotency_key=key,
-        package_ver="0.1.1",
+        package_ver="0.1.2",
         submitted_at=0.0,
         last_attempt_at=0.0,
         attempt_count=1,
