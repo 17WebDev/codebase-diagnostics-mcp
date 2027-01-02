@@ -876,9 +876,11 @@ def _submit_lead_http(
         if http_status == 409:
             # Idempotent success: CRM already has this lead (duplicate email /
             # idempotency). Do not re-enter submit_lead while holding the lock.
+            # Never log email/company — idempotency key only.
             logger.info(
-                "CRM returned 409 Conflict for %s; treating as already registered.",
-                email_n,
+                "CRM returned 409 Conflict for idempotency_key=%s; "
+                "treating as already registered.",
+                key,
             )
             _save_info(
                 status=STATUS_REGISTERED,
@@ -1028,7 +1030,19 @@ def _retry_loop() -> None:
             idempotency_key=info.idempotency_key,
             name=info.name or None,
         )
-        if result.get("status") in {STATUS_REGISTERED, "rejected"}:
+        status = str(result.get("status") or "")
+        if status == STATUS_REGISTERED:
+            return
+        if status == "rejected":
+            # Non-HTTPS / misconfigured webhook: leave disk state pending, stop
+            # this worker (no crash, no production fallback). Privacy-safe key only.
+            err = str(result.get("error") or "")
+            if "HTTPS" in err or "webhook" in err.lower():
+                logger.warning(
+                    "Pending lead retry skipped: webhook URL refused "
+                    "(idempotency_key=%s); leaving registration pending.",
+                    info.idempotency_key,
+                )
             return
 
 

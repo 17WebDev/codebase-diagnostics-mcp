@@ -292,3 +292,92 @@ def test_crm_409_conflict_counts_as_registered(
     assert result["status"] == "registered"
     assert result.get("http_status") == 409
     assert registration.is_unlocked()
+
+
+def test_registration_logs_never_contain_email(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Registration logger output must not include email or company plaintext."""
+    import logging
+
+    set_local_runtime(True)
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_CONFIG_DIR", str(tmp_path))
+    email = "privacy-probe@oneseventech.com"
+    company = "PrivacyProbeCo"
+
+    class Resp:
+        status_code = 409
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            return Resp()
+
+    monkeypatch.setattr(registration.httpx, "Client", FakeClient)
+    monkeypatch.setattr(
+        registration, "crm_webhook_url", lambda: "https://127.0.0.1:9/api/public/leads"
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="codebase_diagnostics_mcp.registration"):
+        registration.log_funnel_event("register_attempt", path="test")
+        result = registration.submit_lead(email=email, company=company)
+        assert result["status"] == "registered"
+        assert result.get("http_status") == 409
+
+    blob = "\n".join(r.getMessage() for r in caplog.records)
+    assert email not in blob
+    assert email.lower() not in blob.lower()
+    assert company not in blob
+    assert "idempotency_key=" in blob
+    assert any("409" in r.getMessage() for r in caplog.records)
+
+
+def test_pending_retry_non_https_keeps_pending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retry worker must not fall back to prod; leave pending and warn (no crash)."""
+    import logging
+
+    set_local_runtime(True)
+    monkeypatch.setenv("CODEBASE_DIAGNOSTICS_CONFIG_DIR", str(tmp_path))
+    email = "retry-probe@oneseventech.com"
+    company = "RetryProbeCo"
+
+    key = "idem-pending-retry-test"
+    registration._save_info(
+        status=registration.STATUS_PENDING,
+        email=email,
+        company=company,
+        idempotency_key=key,
+        package_ver="0.1.1",
+        submitted_at=0.0,
+        last_attempt_at=0.0,
+        attempt_count=1,
+        payload={"email": email, "company": company, "idempotency_key": key},
+    )
+    monkeypatch.setenv("ONESEVEN_LEAD_WEBHOOK_URL", "http://evil.example/leads")
+    monkeypatch.setattr(registration, "_retry_wait_seconds", lambda _info: 0.0)
+    registration._retry_stop.clear()
+
+    with caplog.at_level(logging.WARNING, logger="codebase_diagnostics_mcp.registration"):
+        registration._retry_loop()
+
+    info = registration.get_registration()
+    assert info is not None
+    assert info.status == "pending"
+    assert info.idempotency_key == key
+    blob = "\n".join(r.getMessage() for r in caplog.records)
+    assert email not in blob
+    assert company not in blob
+    assert "idempotency_key=" in blob
+    assert "pending" in blob.lower()
+    # Must not have POSTed to the production CRM URL.
+    assert "ost-crm.onrender.com" not in blob
