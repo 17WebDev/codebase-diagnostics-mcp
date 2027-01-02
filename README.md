@@ -5,7 +5,7 @@
 Read-only **Codebase Diagnostics MCP** by [OneSeven Tech](https://oneseventech.com). Nine engineering audit tools analyze a GitHub repository via the GitHub REST API — never writing to, modifying, or creating anything in user repositories.
 
 - **Product / support:** [oneseventech.com](https://www.oneseventech.com) · [mcp@oneseventech.com](mailto:mcp@oneseventech.com)
-- **Hosted connector URL:** `https://codebase-diagnostics-mcp.onrender.com/mcp` (Streamable HTTP; MCP OAuth 2.1)
+- **Hosted connector URL:** `https://codebase-diagnostics.mcp.oneseventech.com/mcp` (Streamable HTTP; MCP OAuth 2.1)
 - **PyPI:** `pip install codebase-diagnostics-mcp` or `uvx codebase-diagnostics-mcp`
 - **Privacy Policy:** [oneseventech.com/privacy-policy](https://www.oneseventech.com/privacy-policy)
 - **Terms:** [oneseventech.com/terms](https://www.oneseventech.com/terms)
@@ -37,7 +37,7 @@ uvx codebase-diagnostics-mcp
 Point a remote MCP client (Claude, ChatGPT, Cursor, etc.) at:
 
 ```text
-https://codebase-diagnostics-mcp.onrender.com/mcp
+https://codebase-diagnostics.mcp.oneseventech.com/mcp
 ```
 
 Sign in when prompted (work email + company, or GitHub). Hosted OAuth / GitHub users are already registered — no in-chat `register` step. Then pass `owner` / `repo` (and optional `ref` / read-only `token`) to the tools.
