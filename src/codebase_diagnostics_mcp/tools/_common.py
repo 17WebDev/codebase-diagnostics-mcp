@@ -134,14 +134,19 @@ def connect_repo(
     safe_meta = _sanitize_repo_meta(meta, owner, repo)
     branch = safe_ref or meta.get("default_branch")
     safe_branch = sanitize_untrusted(branch, max_len=256) if branch else None
-    state.get_session().connection = {
-        "token": client.token,
-        "token_kind": "user_oauth" if getattr(client, "user_oauth", False) else "other",
+    # Persist only an explicit tool-passed token. Never keep OAuth or hosted
+    # public tokens in plain text on the session — re-resolve those each call.
+    explicit_token = bool(token and str(token).strip())
+    connection: dict[str, Any] = {
         "owner": owner,
         "repo": repo,
         "ref": branch,
         "full_name": meta.get("full_name") or f"{owner}/{repo}",
     }
+    if explicit_token and client.token:
+        connection["token"] = client.token
+        connection["token_kind"] = "explicit"
+    state.get_session().connection = connection
     license_spdx = (
         (meta.get("license") or {}).get("spdx_id") if isinstance(meta.get("license"), dict) else None
     )

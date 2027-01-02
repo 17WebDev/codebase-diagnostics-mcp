@@ -41,6 +41,14 @@ PREVIEW_BASE = f"https://{PREVIEW_HOST}"
 TEST_BASE = "https://codebase-diagnostics-mcp.onrender.com"
 
 
+def _auth_code_sid(code: str) -> str:
+    row = oauth.auth_codes_store_for_tests().get(code)
+    assert row is not None
+    sid = str(row.get("sid") or "")
+    assert sid.startswith("sid:")
+    return sid
+
+
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_KEY_SECRET", "test-oauth-signing-secret-for-pytest")
@@ -517,23 +525,27 @@ def test_github_oauth_full_flow_binds_token_and_preserves_attribution(
     assert "utm_source=cursor" in notes or captured["lead"].get("utm_source") == "cursor" or "cursor" in notes
     assert "octocat" in notes or captured["lead"].get("github_login") == "octocat"
 
-    # Token bound to GitHub user id subject — never to raw email.
-    assert github_oauth.get_github_token_for_identity("eng@acme.io") is None
-    assert github_oauth.get_github_token_for_identity("email:eng@acme.io") is None
-    stored = github_oauth.get_github_token_for_identity("github:1")
+    # Token bound to this sign-in sid + GitHub principal — never to raw email.
+    gh_sid = _auth_code_sid(redir_qs["code"][0])
+    assert github_oauth.get_github_token_for_identity("eng@acme.io", sid=gh_sid) is None
+    assert github_oauth.get_github_token_for_identity("email:eng@acme.io", sid=gh_sid) is None
+    assert github_oauth.get_github_token_for_identity("github:1") is None  # sid required
+    assert github_oauth.get_github_token_for_identity("github:1", sid="sid:other-sign-in") is None
+    stored = github_oauth.get_github_token_for_identity("github:1", sid=gh_sid)
     assert stored == "gho_test_access_token_secret"
-    meta = github_oauth.peek_github_token_meta("github:1")
+    meta = github_oauth.peek_github_token_meta("github:1", sid=gh_sid)
     assert meta is not None
     assert meta["github_login"] == "octocat"
     assert meta["identity"] == "github:1"
+    assert meta["sid"] == gh_sid
     assert meta["has_token"] is True
     assert "gho_" not in json.dumps(meta)
 
-    # Session-bound usage: tools resolve OAuth token via github:<id> principal only.
+    # Session-bound usage: tools resolve OAuth token via github:<id> + this sid.
     state.set_current_session("sess-gh-oauth")
     sess = state.get_session()
     sess.oauth_email = "eng@acme.io"
-    sess.oauth_sub = "sid:test-github-sign-in"
+    sess.oauth_sub = gh_sid
     sess.oauth_principal = "github:1"
     client = client_from_session()
     assert client.token == "gho_test_access_token_secret"
@@ -582,8 +594,10 @@ def test_email_sign_in_cannot_use_github_token_for_same_email(
 ) -> None:
     """Unverified email-form identity must never resolve a stored GitHub token."""
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    gh_sign_in = state.new_oauth_sid()
     github_oauth.store_github_token(
         identity="github:42",
+        sid=gh_sign_in,
         access_token="gho_secret_for_github_user",
         scope="repo read:user user:email",
         github_id=42,
@@ -591,9 +605,11 @@ def test_email_sign_in_cannot_use_github_token_for_same_email(
         email="shared@acme.io",
         company="Acme",
     )
-    assert github_oauth.get_github_token_for_identity("github:42") == "gho_secret_for_github_user"
-    assert github_oauth.get_github_token_for_identity("shared@acme.io") is None
-    assert github_oauth.get_github_token_for_identity("email:shared@acme.io") is None
+    assert github_oauth.get_github_token_for_identity("github:42", sid=gh_sign_in) == (
+        "gho_secret_for_github_user"
+    )
+    assert github_oauth.get_github_token_for_identity("shared@acme.io", sid=gh_sign_in) is None
+    assert github_oauth.get_github_token_for_identity("email:shared@acme.io", sid=gh_sign_in) is None
 
     # Email-form MCP session with the same address cannot inherit the GitHub token.
     state.set_current_session("sess-email-collision")
@@ -611,17 +627,27 @@ def test_email_sign_in_cannot_use_github_token_for_same_email(
     client = client_from_session()
     assert client.token is None
 
-    # GitHub-authenticated session still resolves by stable user id principal.
+    # GitHub-authenticated session resolves only with matching sid + principal.
     state.set_current_session("sess-github-ok")
-    gh_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "sess-github-ok",
-        sid=gh_sid,
+        sid=gh_sign_in,
         sub=state.github_oauth_subject(42),
         email="shared@acme.io",
     )
     assert state.get_session().oauth_principal == "github:42"
     assert client_from_session().token == "gho_secret_for_github_user"
+
+    # A different sign-in for the same GitHub user does not see this token.
+    state.set_current_session("sess-github-other-signin")
+    other_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "sess-github-other-signin",
+        sid=other_sid,
+        sub=state.github_oauth_subject(42),
+        email="shared@acme.io",
+    )
+    assert client_from_session().token != "gho_secret_for_github_user"
 
 
 def test_hosted_mode_never_falls_back_to_env_github_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -659,8 +685,10 @@ def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
 
     assert resolve_token("explicit_tool_token") == "explicit_tool_token"
 
+    gh_sid = state.new_oauth_sid()
     github_oauth.store_github_token(
         identity="github:77",
+        sid=gh_sid,
         access_token="gho_oauth_wins",
         scope="repo read:user user:email",
         github_id=77,
@@ -668,9 +696,8 @@ def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
         email="oauth@acme.io",
         company="Acme",
     )
-    assert resolve_token(None, identity="github:77") == "gho_oauth_wins"
+    assert resolve_token(None, identity="github:77", sid=gh_sid) == "gho_oauth_wins"
     state.set_current_session("hosted-oauth-wins")
-    gh_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "hosted-oauth-wins",
         sid=gh_sid,
@@ -681,13 +708,15 @@ def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
     assert client_from_session(token="explicit_session_token").token == "explicit_session_token"
 
 
-def test_hosted_mode_session_saved_token_beats_hosted_and_oauth(
+def test_hosted_mode_session_saved_explicit_token_beats_hosted_and_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
     monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    gh_sid = state.new_oauth_sid()
     github_oauth.store_github_token(
         identity="github:88",
+        sid=gh_sid,
         access_token="gho_oauth_lower_priority",
         scope="repo read:user user:email",
         github_id=88,
@@ -696,7 +725,6 @@ def test_hosted_mode_session_saved_token_beats_hosted_and_oauth(
         company="Acme",
     )
     state.set_current_session("hosted-session-saved")
-    gh_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "hosted-session-saved",
         sid=gh_sid,
@@ -705,14 +733,24 @@ def test_hosted_mode_session_saved_token_beats_hosted_and_oauth(
     )
     state.get_session().connection = {
         "token": "session_saved_private_pat",
+        "token_kind": "explicit",
         "owner": "acme",
         "repo": "private-app",
     }
     assert client_from_session().token == "session_saved_private_pat"
     assert client_from_session(token="explicit_wins").token == "explicit_wins"
 
-    # Without a saved connection token, OAuth still beats the hosted public PAT.
+    # Without an explicit saved token, OAuth still beats the hosted public PAT.
     state.get_session().connection = {"owner": "acme", "repo": "public-app"}
+    assert client_from_session().token == "gho_oauth_lower_priority"
+
+    # OAuth/hosted tokens left on the session without token_kind=explicit are ignored.
+    state.get_session().connection = {
+        "token": "hosted_public_pat",
+        "token_kind": "other",
+        "owner": "acme",
+        "repo": "public-app",
+    }
     assert client_from_session().token == "gho_oauth_lower_priority"
 
 
@@ -729,9 +767,15 @@ def test_hosted_mode_session_saved_token_beats_hosted_for_email_user(
         sub=state.email_oauth_subject("ops@acme.io"),
         email="ops@acme.io",
     )
-    assert client_from_session().token == "hosted_public_pat"
-    state.get_session().connection = {"token": "user_private_pat"}
+    client = client_from_session()
+    assert client.token == "hosted_public_pat"
+    assert client.suggest_github_signin is True
+    # Plain hosted token must not be persisted; email 404 advice stays on later calls.
+    state.get_session().connection = {"owner": "acme", "repo": "public-app"}
+    assert client_from_session().suggest_github_signin is True
+    state.get_session().connection = {"token": "user_private_pat", "token_kind": "explicit"}
     assert client_from_session().token == "user_private_pat"
+    assert client_from_session().suggest_github_signin is True
 
 
 def test_local_mode_ignores_hosted_github_public_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -775,6 +819,54 @@ def test_github_404_for_email_users_suggests_github_signin(
     assert "hosted_public_pat" not in msg
 
 
+def test_remote_email_hosted_token_first_404_suggests_github_signin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live regression: email sign-in + hosted public PAT + nonexistent repo.
+
+    On 919b6f8 the *first* 404 returned the generic "pass a read-only token…"
+    fallback because ``suggest_github_signin`` was not set on the hosted-token
+    path. Remote mode must advise GitHub sign-in whenever the request is not
+    using a repo-scoped GitHub OAuth token.
+    """
+    from codebase_diagnostics_mcp.github_client import GitHubClient, GitHubError
+
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    state.set_current_session("email-hosted-first-404")
+    email_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "email-hosted-first-404",
+        sid=email_sid,
+        sub=state.email_oauth_subject("ops@acme.io"),
+        email="ops@acme.io",
+    )
+    # Fresh session: no connection dict, no prior tool call — first resolve.
+    assert state.get_session().connection is None
+
+    client = client_from_session()
+    assert client.token == "hosted_public_pat"
+    assert client.user_oauth is False
+    assert client.suggest_github_signin is True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    live = GitHubClient(
+        token=client.token,
+        transport=httpx.MockTransport(handler),
+        user_oauth=client.user_oauth,
+        suggest_github_signin=client.suggest_github_signin,
+    )
+    with pytest.raises(GitHubError) as excinfo:
+        live.get("/repos/acme/does-not-exist")
+    msg = str(excinfo.value)
+    assert "404" in msg
+    assert "sign in with GitHub or pass a read-only token" in msg
+    assert "pass a read-only token that has access to it" not in msg
+    assert "hosted_public_pat" not in msg
+
+
 def test_github_404_for_github_oauth_users_does_not_nudge_signin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -803,8 +895,10 @@ def test_legacy_identity_only_oauth_token_ignored_until_reconsent(
 ) -> None:
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
     monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    gh_sid = state.new_oauth_sid()
     github_oauth.store_github_token(
         identity="github:55",
+        sid=gh_sid,
         access_token="gho_identity_only_legacy",
         scope="read:user,user:email",
         github_id=55,
@@ -812,11 +906,11 @@ def test_legacy_identity_only_oauth_token_ignored_until_reconsent(
         email="legacy@acme.io",
         company="Acme",
     )
-    assert github_oauth.get_github_token_for_identity("github:55") is None
-    assert github_oauth.get_github_token_for_identity("github:55", require_repo=False) == (
-        "gho_identity_only_legacy"
-    )
-    meta = github_oauth.peek_github_token_meta("github:55")
+    assert github_oauth.get_github_token_for_identity("github:55", sid=gh_sid) is None
+    assert github_oauth.get_github_token_for_identity(
+        "github:55", sid=gh_sid, require_repo=False
+    ) == ("gho_identity_only_legacy")
+    meta = github_oauth.peek_github_token_meta("github:55", sid=gh_sid)
     assert meta is not None
     assert "read:user" in meta["scope"]
     assert not github_oauth.scopes_include_repo(meta["scope"])
@@ -824,9 +918,8 @@ def test_legacy_identity_only_oauth_token_ignored_until_reconsent(
     from codebase_diagnostics_mcp.github_client import resolve_token
 
     # Identity-only grant is skipped; remote resolve falls through to hosted public PAT.
-    assert resolve_token(None, identity="github:55") == "hosted_public_pat"
+    assert resolve_token(None, identity="github:55", sid=gh_sid) == "hosted_public_pat"
     state.set_current_session("legacy-identity-only")
-    gh_sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "legacy-identity-only",
         sid=gh_sid,
@@ -997,9 +1090,11 @@ def test_github_oauth_pkce_and_csrf_success_path(monkeypatch: pytest.MonkeyPatch
     )
     assert cb.status_code == 302
     assert "code_verifier=" in captured["body"]
-    assert github_oauth.get_github_token_for_identity("github:99") == "gho_pkce_token"
-    assert github_oauth.get_github_token_for_identity("pkce@acme.io") is None
-    meta = github_oauth.peek_github_token_meta("github:99")
+    mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+    gh_sid = _auth_code_sid(mcp_code)
+    assert github_oauth.get_github_token_for_identity("github:99", sid=gh_sid) == "gho_pkce_token"
+    assert github_oauth.get_github_token_for_identity("pkce@acme.io", sid=gh_sid) is None
+    meta = github_oauth.peek_github_token_meta("github:99", sid=gh_sid)
     assert meta is not None
     assert github_oauth.scopes_include_repo(meta["scope"])
 
@@ -1025,7 +1120,11 @@ def test_github_callback_stores_identity_only_grant_but_api_ignores_it(
                 headers={"X-OAuth-Scopes": "read:user, user:email"},
             )
         if request.url.path == "/user":
-            return httpx.Response(200, json={"login": "partial", "id": 101, "email": None, "company": "Co"})
+            return httpx.Response(
+                200,
+                json={"login": "partial", "id": 101, "email": None, "company": "Co"},
+                headers={"X-OAuth-Scopes": "read:user, user:email"},
+            )
         if request.url.path == "/user/emails":
             return httpx.Response(
                 200,
@@ -1054,17 +1153,135 @@ def test_github_callback_stores_identity_only_grant_but_api_ignores_it(
         )
     )
     assert cb.status_code == 302
-    meta = github_oauth.peek_github_token_meta("github:101")
+    mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+    gh_sid = _auth_code_sid(mcp_code)
+    meta = github_oauth.peek_github_token_meta("github:101", sid=gh_sid)
     assert meta is not None
     assert meta["has_token"] is True
     assert not github_oauth.scopes_include_repo(meta["scope"])
-    assert github_oauth.get_github_token_for_identity("github:101") is None
+    assert github_oauth.get_github_token_for_identity("github:101", sid=gh_sid) is None
     state.set_current_session("partial-grant")
-    sid = state.new_oauth_sid()
     state.bind_or_verify_oauth(
         "partial-grant",
-        sid=sid,
+        sid=gh_sid,
         sub=state.github_oauth_subject(101),
         email="partial@acme.io",
     )
     assert client_from_session().token == "hosted_public_pat"
+
+
+def test_missing_oauth_scopes_mean_not_granted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "login/oauth/access_token" in str(request.url):
+            # No scope field and no X-OAuth-Scopes on the exchange response.
+            return httpx.Response(
+                200,
+                json={"access_token": "gho_missing_scopes", "token_type": "bearer"},
+            )
+        if request.url.path == "/user":
+            # Missing X-OAuth-Scopes on /user as well → treat as NOT granted.
+            return httpx.Response(200, json={"login": "noscope", "id": 202, "email": None, "company": "Co"})
+        if request.url.path == "/user/emails":
+            return httpx.Response(
+                200,
+                json=[{"email": "noscope@acme.io", "primary": True, "verified": True}],
+            )
+        if request.url.path == "/user/orgs":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args: Any, **kwargs: Any):
+        kwargs.pop("transport", None)
+        return real_async_client(*args, transport=transport, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+    gh_state, _csrf, csrf_headers = _start_github_pending(monkeypatch)
+    cb = asyncio.run(
+        oauth_github_callback(
+            _request(
+                "/oauth/github/callback",
+                query=f"code=gh-code-noscope&state={gh_state}",
+                headers=csrf_headers,
+            )
+        )
+    )
+    assert cb.status_code == 302
+    mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+    gh_sid = _auth_code_sid(mcp_code)
+    meta = github_oauth.peek_github_token_meta("github:202", sid=gh_sid)
+    assert meta is not None
+    assert meta["scope"] == ""
+    assert not github_oauth.scopes_include_repo(meta["scope"])
+    assert github_oauth.get_github_token_for_identity("github:202", sid=gh_sid) is None
+    state.set_current_session("missing-scopes")
+    state.bind_or_verify_oauth(
+        "missing-scopes",
+        sid=gh_sid,
+        sub=state.github_oauth_subject(202),
+        email="noscope@acme.io",
+    )
+    assert client_from_session().token == "hosted_public_pat"
+
+
+def test_user_x_oauth_scopes_header_updates_granted_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "gh-client")
+    monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "gh-secret")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "login/oauth/access_token" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"access_token": "gho_from_user_header", "token_type": "bearer"},
+            )
+        if request.url.path == "/user":
+            return httpx.Response(
+                200,
+                json={"login": "hdr", "id": 303, "email": None, "company": "Co"},
+                headers={"X-OAuth-Scopes": "repo, read:user, user:email"},
+            )
+        if request.url.path == "/user/emails":
+            return httpx.Response(
+                200,
+                json=[{"email": "hdr@acme.io", "primary": True, "verified": True}],
+            )
+        if request.url.path == "/user/orgs":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args: Any, **kwargs: Any):
+        kwargs.pop("transport", None)
+        return real_async_client(*args, transport=transport, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+    gh_state, _csrf, csrf_headers = _start_github_pending(monkeypatch)
+    cb = asyncio.run(
+        oauth_github_callback(
+            _request(
+                "/oauth/github/callback",
+                query=f"code=gh-code-hdr&state={gh_state}",
+                headers=csrf_headers,
+            )
+        )
+    )
+    assert cb.status_code == 302
+    mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+    gh_sid = _auth_code_sid(mcp_code)
+    meta = github_oauth.peek_github_token_meta("github:303", sid=gh_sid)
+    assert meta is not None
+    assert github_oauth.scopes_include_repo(meta["scope"])
+    assert github_oauth.get_github_token_for_identity("github:303", sid=gh_sid) == (
+        "gho_from_user_header"
+    )

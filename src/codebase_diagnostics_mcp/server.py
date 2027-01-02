@@ -1340,6 +1340,7 @@ async def oauth_token(request: Request) -> Response:
         client_id=client_id,
         scope=str(auth.get("scope") or "mcp"),
         sub=str(auth.get("sub") or "") or None,
+        sid=str(auth.get("sid") or "") or None,
         auth_method=str(auth.get("auth_method") or "email"),
         email_verified=bool(auth.get("email_verified")),
     )
