@@ -1569,7 +1569,7 @@ def render_authorize_page(
       {oauth_hidden}
       <button type="submit" class="github-btn" id="continue-with-github">Continue with GitHub</button>
     </form>
-    <p class="github-status ready">Requests identity-only GitHub scopes (<code>read:user</code>, <code>user:email</code>) — no write scopes. Public repo metadata is readable without <code>public_repo</code>; private repos need a local <code>GITHUB_TOKEN</code> or an explicit read-only GitHub App.</p>
+    <p class="github-status ready">Read-only. We never get write access.</p>
     <div class="divider"><span>or continue with email</span></div>"""
     else:
         github_block = """
@@ -1734,14 +1734,13 @@ def render_authorize_page(
 </head>
 <body>
   <main class="card">
-    <div class="brand">OneSeven Tech</div>
     <h1>Connect Codebase Diagnostics MCP</h1>
-    <p class="sub">Sign in with GitHub (identity scopes only) or your work email to connect this MCP server. We use this only to follow up on your diagnostics interest.</p>
+    <p class="sub">Sign in with GitHub (identity scopes only) or your email to connect this MCP server. Free. Takes 10 seconds.</p>
     {err_html}
     {github_block}
     <form method="post" action="/oauth/authorize" autocomplete="on">
       {oauth_hidden}
-      <label for="email">Work Email</label>
+      <label for="email">Email</label>
       <input id="email" name="email" type="email" required placeholder="you@company.com" value="{html_escape(email)}" />
       <label for="company">Company Name</label>
       <input id="company" name="company" type="text" required placeholder="Acme Corp" value="{html_escape(company)}" />

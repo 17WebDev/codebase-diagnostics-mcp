@@ -332,9 +332,10 @@ def test_authorize_shows_github_ready_when_configured(monkeypatch: pytest.Monkey
     assert 'action="/oauth/github/start"' in html
     assert "Continue with GitHub" in html
     assert "GitHub OAuth is not configured" not in html
-    assert "read:user" in html
-    assert "user:email" in html
-    assert "public_repo" not in html or "without <code>public_repo</code>" in html or "no write scopes" in html
+    assert "Read-only. We never get write access." in html
+    assert "Requests identity-only GitHub scopes" not in html
+    assert "read:user" not in html
+    assert "user:email" not in html
 
 
 def test_github_start_rejects_when_unconfigured() -> None:
