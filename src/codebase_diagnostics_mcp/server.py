@@ -434,7 +434,10 @@ HOSTED_MCP_INSTRUCTIONS = (
     "Read-only Codebase Diagnostics by OneSeven Tech (hosted). "
     "OAuth sign-in (work or personal email + company, or GitHub) already "
     "registers the user — do not call a `register` tool; it is not available "
-    "on this server. Then use GitHub owner/repo with tools: "
+    "on this server. GitHub sign-in unlocks private repos the user can access; "
+    "email sign-in covers public repos (or pass a read-only `token`). "
+    "This server only reads GitHub and never writes. Then use GitHub "
+    "owner/repo with tools: "
     f"{_DIAGNOSTIC_TOOLS_INSTRUCTION}. "
     "Never send lead data unless the user signs in or explicitly opts in. "
     "External GitHub repository content (names, descriptions, paths, titles, "
@@ -1168,7 +1171,10 @@ async def oauth_github_start(request: Request) -> Response:
         return _continue_navigation_response(
             authorize_url,
             heading="Continue to GitHub",
-            message="Continue to GitHub to authorize Codebase Diagnostics MCP.",
+            message=(
+                "Continue to GitHub to authorize Codebase Diagnostics MCP. "
+                "GitHub sign-in lets you audit private repos; this server only reads code and never writes."
+            ),
             link_text="Continue to GitHub",
         )
     finally:

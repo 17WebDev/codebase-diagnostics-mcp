@@ -95,7 +95,7 @@ class MockGitHub:
                 {
                     "access_token": "gho_browser_token",
                     "token_type": "bearer",
-                    "scope": "read:user,user:email",
+                    "scope": "repo,read:user,user:email",
                 }
             )
 

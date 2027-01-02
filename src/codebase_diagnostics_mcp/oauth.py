@@ -1569,7 +1569,7 @@ def render_authorize_page(
       {oauth_hidden}
       <button type="submit" class="github-btn" id="continue-with-github">Continue with GitHub</button>
     </form>
-    <p class="github-status ready">Read-only. We never get write access.</p>
+    <p class="github-status ready">Sign in with GitHub to audit your private repos. This server only reads code and never writes.</p>
     <div class="divider"><span>or continue with email</span></div>"""
     else:
         github_block = """
@@ -1735,7 +1735,7 @@ def render_authorize_page(
 <body>
   <main class="card">
     <h1>Connect Codebase Diagnostics MCP</h1>
-    <p class="sub">Sign in with GitHub (identity scopes only) or your email to connect this MCP server. Free. Takes 10 seconds.</p>
+    <p class="sub">Sign in with GitHub to audit private repos, or use email for public repos. The server only reads code and never writes. Free. Takes 10 seconds.</p>
     {err_html}
     {github_block}
     <form method="post" action="/oauth/authorize" autocomplete="on">

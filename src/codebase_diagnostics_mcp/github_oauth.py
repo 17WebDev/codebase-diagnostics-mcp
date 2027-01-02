@@ -1,8 +1,12 @@
-"""GitHub OAuth 2.0 (read-only) for hosted Codebase Diagnostics MCP.
+"""GitHub OAuth 2.0 for hosted Codebase Diagnostics MCP.
 
 Completes the MCP OAuth authorize handoff after GitHub sign-in, captures lead
 attribution, and stores the GitHub access token bound to the MCP identity so
 diagnostic tools can call the GitHub API without a pasted ``GITHUB_TOKEN``.
+
+Authorize requests ``repo read:user user:email`` so GitHub sign-in can audit
+private repos the user can access. GitHub's ``repo`` scope is write-capable;
+the MCP server only issues GET/read calls (see ``GitHubClient``).
 """
 
 from __future__ import annotations
@@ -44,10 +48,11 @@ logger = logging.getLogger(__name__)
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
 GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 GITHUB_API_BASE = "https://api.github.com"
-# Identity-only scopes. ``public_repo`` is intentionally omitted: it grants write
-# access on public repositories. Public repo reads work unauthenticated / with
-# identity scopes; private repos require an explicit local token or read-only App.
-DEFAULT_SCOPES = "read:user user:email"
+# ``repo`` unlocks private-repo reads the user can access. It is write-capable on
+# GitHub's model; this server only performs GET/read calls with the token.
+# Users who previously granted identity-only scopes must re-authorize to add ``repo``.
+DEFAULT_SCOPES = "repo read:user user:email"
+REQUIRED_REPO_SCOPE = "repo"
 PENDING_TTL_SECONDS = 600.0
 TOKEN_STORE_TTL_SECONDS = 86400.0 * 7
 
@@ -70,6 +75,32 @@ def github_oauth_client_secret() -> str:
 def github_oauth_scopes() -> str:
     raw = (os.environ.get("GITHUB_OAUTH_SCOPES") or DEFAULT_SCOPES).strip()
     return raw or DEFAULT_SCOPES
+
+
+def parse_oauth_scopes(scope: str | None) -> frozenset[str]:
+    """Normalize GitHub scope strings (space- or comma-separated)."""
+    if not scope:
+        return frozenset()
+    parts = str(scope).replace(",", " ").split()
+    return frozenset(p.strip().lower() for p in parts if p.strip())
+
+
+def scopes_include_repo(scope: str | None) -> bool:
+    """True when granted scopes include full ``repo`` (private + public)."""
+    return REQUIRED_REPO_SCOPE in parse_oauth_scopes(scope)
+
+
+def normalize_granted_scopes(*candidates: str | None) -> str:
+    """Pick the first non-empty scope candidate and normalize to space-separated."""
+    for raw in candidates:
+        scopes = parse_oauth_scopes(raw)
+        if scopes:
+            # Prefer a stable order: repo first when present, then alpha.
+            ordered = sorted(scopes)
+            if REQUIRED_REPO_SCOPE in scopes:
+                ordered = [REQUIRED_REPO_SCOPE] + [s for s in ordered if s != REQUIRED_REPO_SCOPE]
+            return " ".join(ordered)
+    return ""
 
 
 def github_oauth_configured() -> bool:
@@ -252,12 +283,19 @@ def store_github_token(
         _tokens[identity_key] = record
 
 
-def get_github_token_for_identity(identity: str | None) -> str | None:
+def get_github_token_for_identity(
+    identity: str | None,
+    *,
+    require_repo: bool = True,
+) -> str | None:
     """Resolve a stored GitHub token.
 
     Only GitHub-verified subjects (``github:<user_id>``) succeed. Email-form
     identities — including a raw email that happens to match a GitHub account —
     always return ``None``.
+
+    When ``require_repo`` is true (default), identity-only legacy grants without
+    ``repo`` are ignored so the user must re-consent to unlock private repos.
     """
     key = github_token_store_key(identity=identity)
     if not key:
@@ -266,6 +304,8 @@ def get_github_token_for_identity(identity: str | None) -> str | None:
         _purge_tokens()
         row = _tokens.get(key)
     if row is None:
+        return None
+    if require_repo and not scopes_include_repo(row.scope):
         return None
     return decrypt_token(row.access_token_enc)
 
@@ -371,6 +411,12 @@ async def exchange_github_code(code: str, *, code_verifier: str) -> dict[str, An
         if isinstance(data, dict):
             err = data.get("error_description") or data.get("error") or "unknown"
         raise RuntimeError(f"GitHub token exchange rejected: {err}")
+    # GitHub may report granted scopes on the JSON body and/or X-OAuth-Scopes.
+    header_scopes = resp.headers.get("X-OAuth-Scopes") or resp.headers.get("x-oauth-scopes")
+    if header_scopes and not data.get("scope"):
+        data = {**data, "scope": header_scopes}
+    elif header_scopes:
+        data = {**data, "x_oauth_scopes": header_scopes}
     return data
 
 
@@ -486,6 +532,12 @@ async def complete_github_callback(
     access_token = str(token_resp.get("access_token") or "")
     if not access_token:
         raise RuntimeError("GitHub did not return an access token.")
+    # Prefer the token response ``scope`` field; callers may also pass X-OAuth-Scopes.
+    granted_scope = normalize_granted_scopes(
+        token_resp.get("scope"),
+        token_resp.get("x_oauth_scopes"),
+        token_resp.get("X-OAuth-Scopes"),
+    )
     identity = await resolve_github_identity(access_token)
     email = normalize_email(str(identity.get("email") or ""))
     company = str(identity.get("company") or "GitHub").strip()
@@ -503,7 +555,7 @@ async def complete_github_callback(
         identity=github_sub,
         access_token=access_token,
         token_type=str(token_resp.get("token_type") or "bearer"),
-        scope=str(token_resp.get("scope") or github_oauth_scopes()),
+        scope=granted_scope or normalize_granted_scopes(github_oauth_scopes()),
         github_login=login,
         github_id=github_id,
         email=email,

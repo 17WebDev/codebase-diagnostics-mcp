@@ -203,7 +203,7 @@ def test_all_three_signup_routes_omit_pii_from_logs(
                 json={
                     "access_token": "gho_privacy_access_token_secret",
                     "token_type": "bearer",
-                    "scope": "read:user,user:email",
+                    "scope": "repo,read:user,user:email",
                 },
             )
         if request.url.path == "/user":
