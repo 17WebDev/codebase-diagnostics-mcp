@@ -708,6 +708,69 @@ def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
     assert client_from_session(token="explicit_session_token").token == "explicit_session_token"
 
 
+def test_connect_repo_keeps_saved_explicit_token_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: first call with token=, later calls without must keep it.
+
+    After #27, connect_repo only wrote token_kind=explicit when the *current*
+    call passed token=. Call 2 reused the saved token via client_from_session
+    then overwrote connection without it; call 3 fell through to hosted/OAuth.
+    """
+    from codebase_diagnostics_mcp.github_client import GitHubClient
+    from codebase_diagnostics_mcp.tools._common import connect_repo
+
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    state.set_current_session("explicit-persist-3call")
+    email_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "explicit-persist-3call",
+        sid=email_sid,
+        sub=state.email_oauth_subject("ops@acme.io"),
+        email="ops@acme.io",
+    )
+
+    monkeypatch.setattr(
+        GitHubClient,
+        "get_repo",
+        lambda self, owner, repo: {
+            "default_branch": "main",
+            "full_name": f"{owner}/{repo}",
+            "private": True,
+        },
+    )
+    monkeypatch.setattr(GitHubClient, "list_tree", lambda self, owner, repo, ref=None: [])
+
+    client1, _, _ = connect_repo("acme", "private-app", token="user_private_pat")
+    assert client1.token == "user_private_pat"
+    conn1 = state.get_session().connection
+    assert isinstance(conn1, dict)
+    assert conn1.get("token") == "user_private_pat"
+    assert conn1.get("token_kind") == "explicit"
+
+    client2, _, _ = connect_repo("acme", "private-app")
+    assert client2.token == "user_private_pat"
+    conn2 = state.get_session().connection
+    assert isinstance(conn2, dict)
+    assert conn2.get("token") == "user_private_pat"
+    assert conn2.get("token_kind") == "explicit"
+
+    client3, _, _ = connect_repo("acme", "other-private")
+    assert client3.token == "user_private_pat"
+    conn3 = state.get_session().connection
+    assert isinstance(conn3, dict)
+    assert conn3.get("token") == "user_private_pat"
+    assert conn3.get("token_kind") == "explicit"
+    assert conn3.get("repo") == "other-private"
+
+    # OAuth / hosted must still never be written plain onto the session.
+    state.get_session().connection = {"owner": "acme", "repo": "public-app"}
+    client_hosted, _, _ = connect_repo("acme", "public-app")
+    assert client_hosted.token == "hosted_public_pat"
+    assert "token" not in (state.get_session().connection or {})
+
+
 def test_hosted_mode_session_saved_explicit_token_beats_hosted_and_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
