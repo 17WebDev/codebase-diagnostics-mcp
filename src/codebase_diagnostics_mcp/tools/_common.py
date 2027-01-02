@@ -136,6 +136,7 @@ def connect_repo(
     safe_branch = sanitize_untrusted(branch, max_len=256) if branch else None
     state.get_session().connection = {
         "token": client.token,
+        "token_kind": "user_oauth" if getattr(client, "user_oauth", False) else "other",
         "owner": owner,
         "repo": repo,
         "ref": branch,

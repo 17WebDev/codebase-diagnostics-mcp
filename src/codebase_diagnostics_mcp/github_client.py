@@ -6,6 +6,10 @@ connection, session-bound GitHub OAuth subject (``github:<user_id>``),
 ``GITHUB_TOKEN`` / ``GH_TOKEN`` in local/non-hosted mode only, or (remote
 mode only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` when none of the above apply.
 ``GITHUB_TOKEN`` / ``GH_TOKEN`` stay disabled when ``MCP_REMOTE_MODE`` is set.
+
+User OAuth tokens (``gho_…``, including ``repo``-scoped grants) are further
+guarded: non-GET methods are refused even though GitHub's ``repo`` scope is
+write-capable.
 """
 
 from __future__ import annotations
@@ -20,6 +24,13 @@ import httpx
 
 DEFAULT_API_BASE = "https://api.github.com"
 USER_AGENT = "codebase-diagnostics-mcp/0.1.0"
+
+# GitHub user-to-server OAuth access tokens use this prefix.
+_USER_OAUTH_TOKEN_PREFIX = "gho_"
+
+
+def looks_like_user_oauth_token(token: str | None) -> bool:
+    return bool(token) and str(token).strip().startswith(_USER_OAUTH_TOKEN_PREFIX)
 
 # Paths that commonly indicate dependency / infra manifests.
 MANIFEST_BASENAMES = frozenset(
@@ -321,12 +332,18 @@ class GitHubClient:
         api_base: str = DEFAULT_API_BASE,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
+        user_oauth: bool = False,
+        suggest_github_signin: bool = False,
     ) -> None:
         self.token = resolve_token(token)
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
         self._transport = transport
         self._client: httpx.Client | None = None
+        # User OAuth tokens must never be used for non-GET methods.
+        self.user_oauth = bool(user_oauth) or looks_like_user_oauth_token(self.token)
+        # Email / public-PAT paths suggest GitHub sign-in on private-repo 404s.
+        self.suggest_github_signin = bool(suggest_github_signin)
 
     def __enter__(self) -> GitHubClient:
         self._client = self._build_client()
@@ -355,6 +372,14 @@ class GitHubClient:
             self._client = self._build_client()
         return self._client
 
+    def _refuse_non_get_for_user_oauth(self, method: str) -> None:
+        if self.user_oauth and str(method).upper() != "GET":
+            raise GitHubError(
+                "Refusing non-GET GitHub API call while using a user OAuth token "
+                "(server is read-only).",
+                status_code=405,
+            )
+
     def close(self) -> None:
         if self._client is not None:
             self._client.close()
@@ -363,15 +388,21 @@ class GitHubClient:
     def get(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         if not path.startswith("/"):
             path = "/" + path
+        self._refuse_non_get_for_user_oauth("GET")
         resp = self._http().get(path, params=params)
         if resp.status_code == 401:
             raise GitHubError("GitHub authentication failed (401). Provide a valid read-only token.", status_code=401)
         if resp.status_code == 403:
             raise GitHubError("GitHub access forbidden (403). Check token scopes / rate limits.", status_code=403)
         if resp.status_code == 404:
-            # Private repos look like 404 to tokens without access (including the
-            # hosted public-only PAT). Hosted GitHub OAuth is identity-only, so
-            # point users at a read-only token that can see the repo.
+            # Private repos look like 404 without access (hosted public PAT, email
+            # sign-in, or missing install). Email users are pointed at GitHub sign-in.
+            if self.suggest_github_signin:
+                raise GitHubError(
+                    "GitHub resource not found (404). If this is a private repository, "
+                    "sign in with GitHub or pass a read-only token.",
+                    status_code=404,
+                )
             raise GitHubError(
                 "GitHub resource not found (404). If this is a private repository, "
                 "pass a read-only token that has access to it.",
@@ -527,6 +558,7 @@ class GitHubClient:
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         """Optional GraphQL read. Still uses POST to /graphql but query-only payloads."""
+        self._refuse_non_get_for_user_oauth("POST")
         payload = {"query": query, "variables": variables or {}}
         resp = self._http().post("/graphql", json=payload)
         if resp.status_code >= 400:
@@ -541,8 +573,8 @@ def client_from_session(token: str | None = None) -> GitHubClient:
     """Build a client using explicit, session-saved, OAuth, hosted, or env token.
 
     Order: explicit tool ``token`` → session-saved connection token → GitHub
-    OAuth identity token → ``HOSTED_GITHUB_PUBLIC_TOKEN`` (remote only) /
-    ``GITHUB_TOKEN`` / ``GH_TOKEN`` (local only).
+    OAuth identity token (``repo``-scoped) → ``HOSTED_GITHUB_PUBLIC_TOKEN``
+    (remote only) / ``GITHUB_TOKEN`` / ``GH_TOKEN`` (local only).
     """
     from . import state
 
@@ -554,19 +586,37 @@ def client_from_session(token: str | None = None) -> GitHubClient:
     identity = sess.oauth_principal or (
         sess.oauth_sub if state.is_github_oauth_subject(sess.oauth_sub) else None
     )
+    email_principal = bool(identity) and str(identity).startswith("email:")
+    github_principal = bool(identity) and state.is_github_oauth_subject(identity)
     conn = sess.connection
     if token:
-        return GitHubClient(token)
+        return GitHubClient(token, suggest_github_signin=email_principal)
     # A token saved on the session (e.g. from a prior tool call) beats OAuth and
     # the hosted public-repo fallback so a one-shot private-capable token sticks.
     if isinstance(conn, dict):
         saved = conn.get("token")
         if saved and str(saved).strip():
-            return GitHubClient(str(saved).strip())
+            kind = str(conn.get("token_kind") or "").strip().lower()
+            return GitHubClient(
+                str(saved).strip(),
+                user_oauth=kind == "user_oauth" or looks_like_user_oauth_token(str(saved)),
+                suggest_github_signin=False,
+            )
     if isinstance(conn, GitHubClient) and conn.token:
         return conn
     if identity:
-        resolved = resolve_token(None, identity=identity)
-        if resolved:
-            return GitHubClient(resolved)
-    return GitHubClient()
+        # Only treat a real stored OAuth grant as user_oauth. resolve_token() would
+        # fall through to HOSTED_GITHUB_PUBLIC_TOKEN for email / legacy identity-only
+        # grants — that must not be marked as a user OAuth token.
+        try:
+            from .github_oauth import get_github_token_for_identity
+
+            oauth_tok = get_github_token_for_identity(identity)
+        except Exception:
+            oauth_tok = None
+        if oauth_tok:
+            return GitHubClient(oauth_tok, user_oauth=True, suggest_github_signin=False)
+    # Hosted public PAT / unauthenticated: email users (and GitHub users who still
+    # need to re-consent for ``repo``) get sign-in guidance on private 404s.
+    suggest = email_principal or github_principal or not identity
+    return GitHubClient(suggest_github_signin=suggest and state.is_remote_mode())

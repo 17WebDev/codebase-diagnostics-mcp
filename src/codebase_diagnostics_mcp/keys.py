@@ -284,7 +284,7 @@ def issue_key(
     claude_instructions = (
         "In Claude.ai, go to Settings -> Connectors -> Add custom connector and paste "
         f"{mcp_url}. When prompted, sign in with your work email and company name, "
-        "or Continue with GitHub."
+        "or Continue with GitHub (private repos). The server only reads code and never writes."
     )
 
     lead_forwarded = False
