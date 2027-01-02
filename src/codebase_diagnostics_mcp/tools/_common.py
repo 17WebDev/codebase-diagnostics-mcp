@@ -134,16 +134,30 @@ def connect_repo(
     safe_meta = _sanitize_repo_meta(meta, owner, repo)
     branch = safe_ref or meta.get("default_branch")
     safe_branch = sanitize_untrusted(branch, max_len=256) if branch else None
-    # Persist only an explicit tool-passed token. Never keep OAuth or hosted
-    # public tokens in plain text on the session — re-resolve those each call.
-    explicit_token = bool(token and str(token).strip())
+    # Persist only an explicit tool-passed token (or re-persist one already saved
+    # as explicit when a later call reuses it via client_from_session). Never keep
+    # OAuth or hosted public tokens in plain text on the session — re-resolve
+    # those each call.
+    prev = state.get_session().connection
+    prev_explicit = (
+        isinstance(prev, dict)
+        and str(prev.get("token_kind") or "").strip().lower() == "explicit"
+        and bool(str(prev.get("token") or "").strip())
+    )
+    passed_explicit = bool(token and str(token).strip())
+    keep_saved_explicit = (
+        not passed_explicit
+        and prev_explicit
+        and client.token is not None
+        and str(client.token).strip() == str(prev.get("token") or "").strip()
+    )
     connection: dict[str, Any] = {
         "owner": owner,
         "repo": repo,
         "ref": branch,
         "full_name": meta.get("full_name") or f"{owner}/{repo}",
     }
-    if explicit_token and client.token:
+    if (passed_explicit or keep_saved_explicit) and client.token:
         connection["token"] = client.token
         connection["token_kind"] = "explicit"
     state.get_session().connection = connection
