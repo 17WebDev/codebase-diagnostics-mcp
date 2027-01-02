@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from collections import Counter
 from datetime import datetime, timezone
 
 from ..models import Severity
-from ._common import connect_repo, finish_result, finding, parse_dt, safe_tool_error
+from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
+    connect_repo,
+    finish_result,
+    finding,
+    parse_dt,
+    safe_tool_error,
+)
 
 TOOL = "measure_dora_velocity"
 
@@ -18,12 +32,25 @@ def _hours_between(a: datetime | None, b: datetime | None) -> float | None:
 
 
 def measure_dora_velocity(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """PR churn, cycle time, review cadence, deploy frequency, bus factor."""
+    """Measure engineering velocity proxies: PR cycle time, review lag, deploy/release cadence, bus factor.
+
+    Use for DORA-style delivery health questions. Prefer ``assess_qa_testing_maturity``
+    for test/CI maturity alone, or ``run_full_codebase_audit`` for the combined
+    pack. Heuristic proxies from GitHub metadata — not a substitute for
+    production DORA tooling with deploy telemetry.
+
+    Reads pulls, commits, contributors, and releases via the read-only GitHub
+    API (paginated lists). Auth: optional read-only ``token``, or hosted GitHub
+    sign-in for private repos.
+
+    Returns velocity findings and summary metrics. Typical cost: medium quota
+    (several list pages); several seconds on busy repos.
+    """
     try:
         client, meta, _tree = connect_repo(owner, repo, ref=ref, token=token)
         findings = []

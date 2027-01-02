@@ -87,3 +87,49 @@ def test_every_tool_declares_all_four_annotation_hints() -> None:
         assert annotations["destructiveHint"] is destructive, name
         assert annotations["idempotentHint"] is idempotent, name
         assert annotations["openWorldHint"] is open_world, name
+
+
+_GITHUB_DIAGNOSTIC_TOOLS = (
+    "audit_codebase_health",
+    "assess_technical_debt",
+    "run_tech_due_diligence",
+    "assess_refactor_vs_rebuild",
+    "assess_qa_testing_maturity",
+    "measure_dora_velocity",
+    "inventory_tech_stack",
+    "run_full_codebase_audit",
+    "generate_executive_report",
+)
+
+
+def test_diagnostic_tool_descriptions_cover_tdqs_basics() -> None:
+    """Glama TDQS: purpose verb, when-to-use/siblings, read-only GitHub, returns/cost."""
+    tools = asyncio.run(mcp.list_tools())
+    by_name = {t.name: t for t in tools}
+
+    for name in _GITHUB_DIAGNOSTIC_TOOLS:
+        tool = by_name[name]
+        desc = (tool.description or "").strip()
+        assert desc, f"{name}: missing description"
+        assert len(desc) > 200, f"{name}: description too short for TDQS completeness"
+        lower = desc.lower()
+        assert "read-only" in lower or "read only" in lower, f"{name}: mention read-only GitHub"
+        assert "github" in lower, f"{name}: mention GitHub"
+        # Sibling / usage guidance (when to use vs alternatives).
+        assert (
+            "prefer" in lower
+            or "use when" in lower
+            or "follow with" in lower
+            or "use after" in lower
+            or "use as" in lower
+        ), f"{name}: missing usage/sibling guidance"
+        assert "return" in lower, f"{name}: say what it returns"
+        assert "cost" in lower or "second" in lower or "quota" in lower, f"{name}: cost/latency hint"
+
+        schema = tool.inputSchema or {}
+        props = schema.get("properties") or {}
+        assert props, f"{name}: expected input properties"
+        for pname, pschema in props.items():
+            assert (pschema.get("description") or "").strip(), (
+                f"{name}.{pname}: parameter description required for schema coverage"
+            )

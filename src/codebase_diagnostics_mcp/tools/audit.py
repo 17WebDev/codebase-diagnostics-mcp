@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from collections import Counter
 
 from ..models import Severity
 from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     file_size_map,
@@ -22,12 +30,28 @@ BLOAT_BYTES = 250_000
 
 
 def audit_codebase_health(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Overall codebase health, structure, stale/legacy hotspots, and file bloat."""
+    """Flag overall codebase health risks: structure, stale/legacy path hotspots, and oversized files.
+
+    Use when you need a fast structural health pass on one GitHub repository.
+    Prefer ``assess_technical_debt`` for TODO/complexity/churn depth, or
+    ``run_full_codebase_audit`` to run all seven modules together. Do not use this
+    to edit code or open PRs — follow with ``generate_executive_report`` when you
+    need a shareable PDF brief.
+
+    Reads the repository via the read-only GitHub API (tree/metadata GETs only).
+    Auth: optional read-only ``token``, or hosted GitHub sign-in for private repos;
+    public repos work without a personal token subject to rate limits.
+
+    Returns structured findings plus a health score/summary (Markdown + dashboard
+    card in MCP Apps clients). Typical cost: a few GitHub API calls and
+    seconds on small/medium repos; larger trees cost more API quota but stay
+    cheap compared with ``run_full_codebase_audit``.
+    """
     try:
         _client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)

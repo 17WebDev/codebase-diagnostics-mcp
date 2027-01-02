@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from ..models import Severity
 from ..scoring.metrics import path_flags
 from ._common import (
     AI_HINT_RE,
     WRAPPER_HINTS,
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     finish_result,
@@ -21,12 +29,25 @@ SAMPLE_LIMIT = 30
 
 
 def run_tech_due_diligence(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Architecture context, own-IP vs wrapper/AI indicators, license/dep risk."""
+    """Assess plug-in readiness and inheritance liability: license, wrapper/AI indicators, and dep risk.
+
+    Use for M&A, vendor evaluation, or “can we inherit this codebase?” questions.
+    Prefer ``inventory_tech_stack`` for language/framework inventory alone, or
+    ``run_full_codebase_audit`` when you need every diagnostic module. Do not use
+    for security penetration testing beyond static path/content signals.
+
+    Reads repo metadata, dependency manifests, and sampled sources via the
+    read-only GitHub API. Auth: optional read-only ``token``, or hosted GitHub
+    sign-in for private repos.
+
+    Returns findings, plugin-readiness style scores, and license/dep context.
+    Typical cost: medium — metadata plus ~30 sampled file GETs; several seconds.
+    """
     try:
         client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)

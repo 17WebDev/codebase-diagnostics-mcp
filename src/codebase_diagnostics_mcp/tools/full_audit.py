@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from ..github_client import GitHubError, validate_owner_repo, validate_ref
 from .audit import audit_codebase_health
 from .debt import assess_technical_debt
@@ -10,7 +14,14 @@ from .dora import measure_dora_velocity
 from .qa import assess_qa_testing_maturity
 from .refactor import assess_refactor_vs_rebuild
 from .stack import inventory_tech_stack
-from ._common import finish_result, safe_tool_error
+from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
+    finish_result,
+    safe_tool_error,
+)
 
 TOOL = "run_full_codebase_audit"
 INVALID_REPO_PLACEHOLDER = "(invalid-repository)"
@@ -27,12 +38,28 @@ MODULE_RUNNERS = (
 
 
 def run_full_codebase_audit(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Run all seven diagnostic modules and return an aggregated payload."""
+    """Run all seven diagnostic modules on one GitHub repo and return an aggregated payload.
+
+    Use as the default one-shot when the user wants a complete codebase
+    diagnostic. Prefer an individual module (``audit_codebase_health``,
+    ``assess_technical_debt``, ``run_tech_due_diligence``,
+    ``assess_refactor_vs_rebuild``, ``assess_qa_testing_maturity``,
+    ``measure_dora_velocity``, or ``inventory_tech_stack``) when only that
+    slice is needed. Follow with ``generate_executive_report`` for a PDF/Markdown
+    leadership brief (report may re-run a full audit if the session is empty).
+
+    Each module reads via the read-only GitHub API only. Auth: optional read-only
+    ``token``, or hosted GitHub sign-in for private repos.
+
+    Returns per-module results, rolled-up findings counts, scores, and warnings.
+    Typical cost: sum of the seven modules — highest GitHub quota and latency
+    (often tens of seconds on large repos).
+    """
     try:
         # Never echo rejected owner/repo into summaries or downstream reports.
         try:

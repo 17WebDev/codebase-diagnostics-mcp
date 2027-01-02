@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from collections import Counter
 
 from ..models import Severity
 from ..scoring.metrics import complexity_for_file, scan_security_text, summarize_complexity
 from ._common import (
+    OWNER_DESC,
+    REF_DESC,
+    REPO_DESC,
+    TOKEN_DESC,
     blob_paths,
     connect_repo,
     count_todos_in_text,
@@ -22,12 +30,27 @@ SAMPLE_LIMIT = 40
 
 
 def assess_technical_debt(
-    owner: str,
-    repo: str,
-    ref: str | None = None,
-    token: str | None = None,
+    owner: Annotated[str, Field(description=OWNER_DESC)],
+    repo: Annotated[str, Field(description=REPO_DESC)],
+    ref: Annotated[str | None, Field(description=REF_DESC)] = None,
+    token: Annotated[str | None, Field(description=TOKEN_DESC)] = None,
 ) -> dict:
-    """Debt quantification, complexity/churn hotspots, TODO density, maintenance drag."""
+    """Quantify technical debt: TODO/FIXME density, complexity hotspots, churn, and maintenance drag.
+
+    Use when leadership asks how much debt exists or where maintenance cost
+    concentrates. Prefer ``audit_codebase_health`` for structural/legacy/bloat
+    only, ``assess_refactor_vs_rebuild`` for keep-vs-rewrite decisions, or
+    ``run_full_codebase_audit`` for the combined pack. Not for writing fixes —
+    pair with ``generate_executive_report`` for a PDF brief.
+
+    Reads repository contents and recent commits via the read-only GitHub API
+    (samples up to ~40 largest source files). Auth: optional read-only ``token``,
+    or hosted GitHub sign-in for private repos.
+
+    Returns debt score, findings, and sampled metrics. Typical cost: tens of
+    content GETs plus commit list pages — medium GitHub quota use; expect
+    several seconds on active repos.
+    """
     try:
         client, meta, tree = connect_repo(owner, repo, ref=ref, token=token)
         paths = blob_paths(tree)
