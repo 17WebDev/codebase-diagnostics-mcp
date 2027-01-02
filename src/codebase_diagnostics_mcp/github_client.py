@@ -2,8 +2,10 @@
 
 Only GET requests are issued. Never creates, updates, or deletes repository
 resources. Auth via ``token`` argument, session-bound GitHub OAuth subject
-(``github:<user_id>``), or ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables
-in local/non-hosted mode only (disabled when ``MCP_REMOTE_MODE`` is set).
+(``github:<user_id>``), ``GITHUB_TOKEN`` / ``GH_TOKEN`` in local/non-hosted
+mode only, or (remote mode only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` when no
+explicit/OAuth token is available. ``GITHUB_TOKEN`` / ``GH_TOKEN`` stay
+disabled when ``MCP_REMOTE_MODE`` is set.
 """
 
 from __future__ import annotations
@@ -273,12 +275,15 @@ def resolve_token(token: str | None = None, *, identity: str | None = None) -> s
     """Resolve a GitHub token without logging or returning secrets to callers beyond use.
 
     Preference: explicit ``token`` → session-bound GitHub OAuth token for a
-    GitHub-only ``identity`` (``github:<user_id>``) → ``GITHUB_TOKEN`` /
-    ``GH_TOKEN`` env (local CLI / non-hosted only).
+    GitHub-only ``identity`` (``github:<user_id>``) → (remote mode only)
+    ``HOSTED_GITHUB_PUBLIC_TOKEN`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env
+    (local CLI / non-hosted only).
 
-    In hosted remote mode (``MCP_REMOTE_MODE``) the process-wide env fallback is
-    disabled so unauthenticated or email-only users cannot inherit a server-level
-    GitHub token.
+    In hosted remote mode (``MCP_REMOTE_MODE``), ``GITHUB_TOKEN`` / ``GH_TOKEN``
+    stay disabled so users cannot inherit a general server-level token. The
+    separate ``HOSTED_GITHUB_PUBLIC_TOKEN`` env (fine-grained PAT, public repos
+    read-only) is the only process-wide fallback and must never be logged or
+    echoed in errors.
     """
     if token and str(token).strip():
         return str(token).strip()
@@ -294,7 +299,8 @@ def resolve_token(token: str | None = None, *, identity: str | None = None) -> s
     from .state import is_remote_mode
 
     if is_remote_mode():
-        return None
+        hosted = os.environ.get("HOSTED_GITHUB_PUBLIC_TOKEN", "").strip()
+        return hosted or None
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         raw = os.environ.get(name, "").strip()
         if raw:
@@ -360,7 +366,13 @@ class GitHubClient:
         if resp.status_code == 403:
             raise GitHubError("GitHub access forbidden (403). Check token scopes / rate limits.", status_code=403)
         if resp.status_code == 404:
-            raise GitHubError("GitHub resource not found.", status_code=404)
+            # Private repos look like 404 to tokens without access (including the
+            # hosted public-only PAT). Point users at GitHub sign-in / a private-capable token.
+            raise GitHubError(
+                "GitHub resource not found (404). If this is a private repository, "
+                "sign in with GitHub or provide a token with private repo access.",
+                status_code=404,
+            )
         if resp.status_code >= 400:
             raise GitHubError(
                 f"GitHub API error {resp.status_code}: {_safe_error_fragment(resp.text, max_len=120)}",
