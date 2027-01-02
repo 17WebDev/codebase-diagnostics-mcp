@@ -47,6 +47,7 @@ def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MCP_REQUIRE_OAUTH", "false")
     monkeypatch.delenv("MCP_PUBLIC_BASE_URL", raising=False)
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.delenv("HOSTED_GITHUB_PUBLIC_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_OAUTH_CLIENT_ID", raising=False)
     monkeypatch.delenv("GITHUB_OAUTH_CLIENT_SECRET", raising=False)
     monkeypatch.delenv("GITHUB_OAUTH_SCOPES", raising=False)
@@ -55,6 +56,7 @@ def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("INSTANTLY_CAMPAIGN_ID", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("HOSTED_GITHUB_PUBLIC_TOKEN", raising=False)
     oauth.reset_oauth_state_for_tests()
     github_oauth.reset_github_oauth_for_tests()
     reset_rate_limiters_for_tests()
@@ -617,6 +619,7 @@ def test_hosted_mode_never_falls_back_to_env_github_token(monkeypatch: pytest.Mo
     monkeypatch.setenv("MCP_REMOTE_MODE", "1")
     monkeypatch.setenv("GITHUB_TOKEN", "env_pat_should_not_leak")
     monkeypatch.setenv("GH_TOKEN", "env_gh_should_not_leak")
+    monkeypatch.delenv("HOSTED_GITHUB_PUBLIC_TOKEN", raising=False)
     state.set_current_session("hosted-no-oauth")
     assert client_from_session().token is None
     from codebase_diagnostics_mcp.github_client import resolve_token
@@ -625,11 +628,83 @@ def test_hosted_mode_never_falls_back_to_env_github_token(monkeypatch: pytest.Mo
     assert resolve_token(None, identity="email:ops@acme.io") is None
 
 
+def test_hosted_mode_uses_hosted_github_public_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    monkeypatch.setenv("GITHUB_TOKEN", "env_pat_should_not_leak")
+    monkeypatch.setenv("GH_TOKEN", "env_gh_should_not_leak")
+    state.set_current_session("hosted-public-fallback")
+    from codebase_diagnostics_mcp.github_client import resolve_token
+
+    assert resolve_token(None) == "hosted_public_pat"
+    assert resolve_token(None, identity="email:ops@acme.io") == "hosted_public_pat"
+    assert client_from_session().token == "hosted_public_pat"
+
+
+def test_hosted_mode_explicit_and_oauth_beat_hosted_public_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_REMOTE_MODE", "1")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat")
+    from codebase_diagnostics_mcp.github_client import resolve_token
+
+    assert resolve_token("explicit_tool_token") == "explicit_tool_token"
+
+    github_oauth.store_github_token(
+        identity="github:77",
+        access_token="gho_oauth_wins",
+        github_id=77,
+        github_login="oauth-user",
+        email="oauth@acme.io",
+        company="Acme",
+    )
+    assert resolve_token(None, identity="github:77") == "gho_oauth_wins"
+    state.set_current_session("hosted-oauth-wins")
+    gh_sid = state.new_oauth_sid()
+    state.bind_or_verify_oauth(
+        "hosted-oauth-wins",
+        sid=gh_sid,
+        sub=state.github_oauth_subject(77),
+        email="oauth@acme.io",
+    )
+    assert client_from_session().token == "gho_oauth_wins"
+    assert client_from_session(token="explicit_session_token").token == "explicit_session_token"
+
+
+def test_local_mode_ignores_hosted_github_public_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_public_pat_local_ignored")
+    state.set_current_session("local-no-hosted-fallback")
+    from codebase_diagnostics_mcp.github_client import resolve_token
+
+    assert resolve_token(None) is None
+    assert client_from_session().token is None
+
+
 def test_local_mode_still_allows_env_github_token_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MCP_REMOTE_MODE", raising=False)
     monkeypatch.setenv("GH_TOKEN", "env_gh_local_ok")
+    monkeypatch.setenv("HOSTED_GITHUB_PUBLIC_TOKEN", "hosted_should_not_win_locally")
     state.set_current_session("local-fallback")
     assert client_from_session().token == "env_gh_local_ok"
+
+
+def test_github_404_mentions_private_repo_github_signin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codebase_diagnostics_mcp.github_client import GitHubClient, GitHubError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    client = GitHubClient(token="hosted_public_pat", transport=httpx.MockTransport(handler))
+    with pytest.raises(GitHubError) as excinfo:
+        client.get("/repos/acme/private-thing")
+    msg = str(excinfo.value)
+    assert "404" in msg
+    assert "private" in msg.lower()
+    assert "sign in with GitHub" in msg
+    assert "hosted_public_pat" not in msg
 
 
 def _start_github_pending(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, list[tuple[bytes, bytes]]]:

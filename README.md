@@ -40,7 +40,7 @@ Point a remote MCP client (Claude, ChatGPT, Cursor, etc.) at:
 https://codebase-diagnostics.mcp.oneseventech.com/mcp
 ```
 
-Sign in when prompted (work email + company, or GitHub). Hosted OAuth / GitHub users are already registered — no in-chat `register` step. Then pass `owner` / `repo` (and optional `ref` / read-only `token`) to the tools.
+Sign in when prompted (work email + company, or GitHub). Hosted OAuth / GitHub users are already registered — no in-chat `register` step. Then pass `owner` / `repo` (and optional `ref` / read-only `token`) to the tools. Public repos work for email sign-in when the host sets `HOSTED_GITHUB_PUBLIC_TOKEN` (fine-grained public-repo read-only PAT; see deploy docs). Private repos need GitHub sign-in or a private-capable token.
 
 ### PyPI CLI (default: local tools + in-chat registration)
 
