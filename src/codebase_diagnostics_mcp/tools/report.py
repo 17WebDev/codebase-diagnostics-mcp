@@ -27,6 +27,8 @@ from ..untrusted import (
     escape_for_markdown,
     format_untrusted_plain,
     is_marked_untrusted,
+    peel_untrusted_markers,
+    sanitize_repo_full_name,
     sanitize_untrusted,
 )
 from ._common import finish_result, safe_tool_error
@@ -62,20 +64,25 @@ def _repository_label(inv: dict[str, Any]) -> str:
     """Build a repository label without echoing rejected owner/repo values."""
     full = inv.get("full_name")
     if isinstance(full, str) and full.strip():
-        if full == INVALID_REPO_PLACEHOLDER or is_marked_untrusted(full):
+        if full == INVALID_REPO_PLACEHOLDER:
             return full
-        if "/" in full:
-            owner_part, _, repo_part = full.partition("/")
+        peeled = peel_untrusted_markers(full)
+        if is_marked_untrusted(full) and "/" not in peeled:
+            return full
+        if "/" in peeled:
+            owner_part, _, repo_part = peeled.partition("/")
             if is_valid_owner_name(owner_part) and is_valid_repo_name(repo_part):
-                return full
+                return peeled
         return INVALID_REPO_PLACEHOLDER
 
     owner = inv.get("owner")
     repo = inv.get("repo")
     if isinstance(owner, str) and isinstance(repo, str):
-        if is_marked_untrusted(owner) and is_marked_untrusted(repo):
-            return f"{owner}/{repo}"
-        if is_valid_owner_name(owner) and is_valid_repo_name(repo):
+        owner_s = peel_untrusted_markers(owner)
+        repo_s = peel_untrusted_markers(repo)
+        if is_valid_owner_name(owner_s) and is_valid_repo_name(repo_s):
+            return f"{owner_s}/{repo_s}"
+        if is_marked_untrusted(owner) or is_marked_untrusted(repo):
             return f"{owner}/{repo}"
     if owner or repo:
         return INVALID_REPO_PLACEHOLDER
@@ -209,7 +216,15 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
     all_errors = [e for r in state.RESULTS.values() for e in r.errors]
     finding_dicts = [f.model_dump(mode="json") for f in findings]
     roadmap = _remediation_roadmap(findings)
-    incomplete = bool(all_errors)
+    # Treat hard errors and mild partial fetch warnings as an incomplete scan.
+    all_warnings = [
+        w
+        for r in state.RESULTS.values()
+        for w in ((r.summary or {}).get("warnings") or [])
+        if str(w).strip()
+    ]
+    any_partial = any(bool((r.summary or {}).get("partial")) for r in state.RESULTS.values())
+    incomplete = bool(all_errors) or any_partial or bool(all_warnings)
     grade = _risk_grade(counts, incomplete=incomplete and not findings)
 
     # CodeOps eight-pillar scorecard (feeds Markdown/HTML + the PDF optional slot).
@@ -262,6 +277,8 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
         "errors": all_errors,
         "errors_total": len(all_errors),
         "errors_truncated": False,
+        "warnings": all_warnings,
+        "partial": any_partial or bool(all_warnings),
         "overall_grade": grade.get("grade"),
         "overall_label": grade.get("label"),
         "overall_color": grade.get("color"),
@@ -271,6 +288,9 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
                 "severity_counts": counts,
                 "findings": finding_dicts,
                 "errors_total": len(all_errors),
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "partial": any_partial or bool(all_warnings),
                 "tools_run": list(state.RESULTS.keys()),
             },
             grade,
@@ -292,8 +312,8 @@ def build_report(*, collect_git: bool = True, local_git_path: str | None = None)
 
 
 def to_markdown(rep: dict[str, Any]) -> str:
-    repo = sanitize_untrusted(rep.get("repository") or "n/a")
-    ref = sanitize_untrusted(rep.get("ref") or "n/a")
+    repo = sanitize_repo_full_name(rep.get("repository") or "n/a")
+    ref = sanitize_untrusted(rep.get("ref") or "n/a", mark=True)
     grade = rep.get("overall_grade") or "?"
     label = rep.get("overall_label") or "Risk grade"
     verdict = rep.get("verdict") or ""
@@ -314,9 +334,23 @@ def to_markdown(rep: dict[str, Any]) -> str:
         "",
         escape_for_markdown(verdict),
         "",
-        "## Severity Overview",
-        "",
     ]
+    from .report_pdf import _incomplete_scan_plain
+
+    incomplete_notice = _incomplete_scan_plain(rep)
+    if incomplete_notice:
+        lines.extend(
+            [
+                f"**Scan incomplete — {escape_for_markdown(incomplete_notice)}**",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Severity Overview",
+            "",
+        ]
+    )
     for sev in ("critical", "high", "medium", "low", "info"):
         lines.append(f"- **{sev}**: {counts.get(sev, 0)}")
 
@@ -573,7 +607,7 @@ a.cta{{display:inline-block;margin-top:1.5rem;background:#6C80FC;color:#fff;padd
   <p style="color:#B7BEE7;letter-spacing:.08em;font-size:.75rem">CODEBASE DIAGNOSTICS · EXECUTIVE BRIEF</p>
   <div class="mint"></div>
   <h1>Codebase Risk &amp; Delivery Executive Brief</h1>
-  <p>{esc(sanitize_untrusted(rep.get('repository')))} · {esc(sanitize_untrusted(rep.get('ref')))}</p>
+  <p>{esc(sanitize_repo_full_name(rep.get('repository')))} · {esc(sanitize_untrusted(rep.get('ref'), mark=True))}</p>
   <p>{esc(rep.get('generated_at'))}</p>
 </header>
 <main>

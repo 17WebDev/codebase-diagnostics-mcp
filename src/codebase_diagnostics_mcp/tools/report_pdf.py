@@ -335,16 +335,24 @@ def _error_total(rep: dict[str, Any]) -> int:
 
 def _incomplete_scan_plain(rep: dict[str, Any]) -> str | None:
     n = _error_total(rep)
-    if n <= 0:
+    warnings = rep.get("warnings") if isinstance(rep.get("warnings"), list) else []
+    warn_n = len(warnings)
+    partial = bool(rep.get("partial"))
+    if n <= 0 and warn_n <= 0 and not partial:
         return None
-    unit = "error" if n == 1 else "errors"
-    msg = f"Some checks could not be completed ({n} {unit})."
-    truncated = bool(rep.get("errors_truncated")) or (
-        isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
-    )
-    if truncated:
-        msg += " Error list shortened."
-    return msg
+    if n > 0:
+        unit = "error" if n == 1 else "errors"
+        msg = f"Some checks could not be completed ({n} {unit})."
+        truncated = bool(rep.get("errors_truncated")) or (
+            isinstance(rep.get("errors"), list) and n > len(rep.get("errors") or [])
+        )
+        if truncated:
+            msg += " Error list shortened."
+        return msg
+    if warn_n > 0:
+        unit = "warning" if warn_n == 1 else "warnings"
+        return f"Some checks completed only partially ({warn_n} {unit})."
+    return "Some checks completed only partially (fetch warnings)."
 
 
 def _risk_grade(counts: dict[str, Any], *, incomplete: bool) -> dict[str, str]:
