@@ -100,8 +100,9 @@ def test_finding_helper_populates_remediation_fields():
     assert f.effort
     assert f.get_help
     assert "legacy modernization" in f.get_help
-    # Finding.resource stays marked; step/command path embeds are cleaned for copy-paste.
-    assert f.resource and "[untrusted]" in f.resource
+    # Finding.resource is cleaned (no [untrusted] markers) for readable output.
+    assert f.resource == "src/old_utils.py"
+    assert "[untrusted]" not in f.resource
     assert any("old_utils" in step for step in f.fix_steps)
     assert f.fix_commands and all("[untrusted]" not in cmd for cmd in f.fix_commands)
 

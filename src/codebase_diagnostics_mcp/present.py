@@ -12,7 +12,7 @@ from .untrusted import (
     UNTRUSTED_DATA_INSTRUCTION,
     escape_for_code_span,
     escape_for_markdown,
-    sanitize_untrusted,
+    format_untrusted_plain,
 )
 
 _MAX_FINDINGS = 50
@@ -58,9 +58,9 @@ def _cap_findings(findings: list[Any] | None, limit: int = _MAX_FINDINGS) -> lis
         compact.append(
             {
                 "severity": f.get("severity"),
-                "title": sanitize_untrusted(title) if title is not None else title,
+                "title": format_untrusted_plain(title) if title is not None else title,
                 "category": f.get("category"),
-                "resource": sanitize_untrusted(resource) if resource is not None else None,
+                "resource": format_untrusted_plain(resource) if resource is not None else None,
                 "recommendation": (f.get("recommendation") or "")[:240] or None,
                 "why_it_matters": (f.get("why_it_matters") or "")[:400] or None,
                 "fix_steps": fix_steps[:12] or None,
@@ -144,38 +144,46 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
     lines = [f"## {title}", "", f"_{UNTRUSTED_DATA_INSTRUCTION}_", ""]
     if summary.get("full_name") or summary.get("repository"):
         repo_label = summary.get("full_name") or summary.get("repository")
-        lines.append(f"Repository: `{_escape_code(sanitize_untrusted(repo_label))}`")
+        lines.append(f"Repository: `{_escape_code(format_untrusted_plain(repo_label))}`")
         lines.append("")
 
-    interesting = [
-        (k, v)
-        for k, v in summary.items()
-        if k
-        in {
-            "health_score",
-            "debt_score",
-            "maintenance_drag_score",
-            "plugin_readiness_score",
-            "inheritance_liability_score",
-            "keep_score",
-            "rewrite_score",
-            "decision",
-            "qa_maturity_score",
-            "test_to_source_ratio",
-            "bus_factor_half_contributions",
-            "avg_cycle_time_hours",
-            "deploy_frequency_per_month_proxy",
-            "primary_language",
-            "frameworks",
-            "databases",
-            "cloud_infra",
-            "findings_total",
-            "findings_count",
-            "overall_score",
-            "overall_grade",
-        }
-        or str(k).endswith("_score")
-    ]
+    interesting = []
+    for k, v in summary.items():
+        if not (
+            k
+            in {
+                "health_score",
+                "debt_score",
+                "maintenance_drag_score",
+                "plugin_readiness_score",
+                "inheritance_liability_score",
+                "keep_score",
+                "rewrite_score",
+                "decision",
+                "qa_maturity_score",
+                "test_to_source_ratio",
+                "bus_factor_half_contributions",
+                "avg_cycle_time_hours",
+                "deploy_frequency_per_month_proxy",
+                "primary_language",
+                "frameworks",
+                "databases",
+                "cloud_infra",
+                "findings_total",
+                "findings_count",
+                "overall_score",
+                "overall_grade",
+                "partial",
+            }
+            or str(k).endswith("_score")
+        ):
+            continue
+        # Skip noise: empty lists and falsey partial flags.
+        if isinstance(v, list) and not v:
+            continue
+        if k == "partial" and not v:
+            continue
+        interesting.append((k, v))
     scorecard = summary.get("codeops_scorecard")
     if isinstance(scorecard, dict) and scorecard.get("overall_grade") is not None:
         interesting.insert(
@@ -189,6 +197,28 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
             lines.append(f"- **{k}**: `{_escape_code(v)}`")
         lines.append("")
 
+    # Tech-stack inventory must surface deps/manifests in the text the client shows.
+    if kind == "stack":
+        lines.extend(_stack_inventory_section(summary))
+
+    errors = data.get("errors") if isinstance(data, dict) else None
+    if not isinstance(errors, list):
+        errors = summary.get("errors") if isinstance(summary.get("errors"), list) else []
+    summary_error = summary.get("error")
+    if summary_error and not errors:
+        errors = [summary_error]
+    if errors:
+        lines.append("### Errors")
+        lines.append("")
+        for err in errors[:12]:
+            lines.append(f"- {_escape_md(format_untrusted_plain(err))}")
+        lines.append("")
+        if summary.get("ok") is False or summary.get("partial"):
+            lines.append(
+                "_This result is incomplete — do not treat an empty findings list as a clean bill of health._"
+            )
+            lines.append("")
+
     if kind == "report" and summary.get("content"):
         # Prefer embedded markdown content for executive report.
         content = summary.get("markdown") or summary.get("content")
@@ -201,6 +231,60 @@ def _markdown_for(kind: str, data: dict[str, Any], findings: list[dict[str, Any]
     lines.extend(_remediation_details(findings))
     lines.extend(_cta_block())
     return "\n".join(lines)
+
+
+def _stack_inventory_section(summary: dict[str, Any]) -> list[str]:
+    """Render languages / manifests / key dependencies for inventory_tech_stack."""
+    lines: list[str] = ["### Inventory", ""]
+    languages = summary.get("languages")
+    if isinstance(languages, dict) and languages:
+        ranked = sorted(
+            ((format_untrusted_plain(k), v) for k, v in languages.items()),
+            key=lambda item: (-(item[1] if isinstance(item[1], (int, float)) else 0), item[0]),
+        )
+        shown = ", ".join(
+            f"{name} ({count})" if isinstance(count, (int, float)) else name
+            for name, count in ranked[:12]
+        )
+        lines.append(f"- **languages**: {shown}")
+    elif summary.get("primary_language"):
+        lines.append(f"- **primary_language**: `{_escape_code(summary.get('primary_language'))}`")
+
+    for key, label in (
+        ("frameworks", "frameworks"),
+        ("databases", "databases"),
+        ("cloud_infra", "cloud_infra"),
+    ):
+        values = summary.get(key)
+        if isinstance(values, list) and values:
+            shown = ", ".join(format_untrusted_plain(v) for v in values[:20])
+            lines.append(f"- **{label}**: {shown}")
+
+    manifests = summary.get("manifests")
+    if isinstance(manifests, list) and manifests:
+        shown = ", ".join(f"`{_escape_code(p)}`" for p in manifests[:20])
+        extra = ""
+        total = summary.get("manifests_total")
+        if isinstance(total, int) and total > len(manifests):
+            extra = f" (+{total - len(manifests)} more)"
+        lines.append(f"- **manifests**: {shown}{extra}")
+    else:
+        lines.append("- **manifests**: _none detected_")
+
+    deps = summary.get("key_dependencies")
+    if isinstance(deps, list) and deps:
+        shown = ", ".join(format_untrusted_plain(d) for d in deps[:40])
+        extra = ""
+        total = summary.get("key_dependencies_total")
+        if isinstance(total, int) and total > len(deps):
+            extra = f" (+{total - len(deps)} more)"
+        elif summary.get("key_dependencies_truncated"):
+            extra = " (truncated)"
+        lines.append(f"- **key_dependencies**: {shown}{extra}")
+    else:
+        lines.append("- **key_dependencies**: _none detected_")
+    lines.append("")
+    return lines
 
 
 def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
@@ -241,15 +325,23 @@ def present_tool_result(kind: str, raw: Any) -> CallToolResult | dict[str, Any]:
             structured["findings"] = _cap_findings(nested_findings)
             structured["findings_count"] = len(nested_findings)
     text = _markdown_for(kind, data, findings)
+    # isError only for hard failures (ok=False), not mild partial fetch noise.
+    is_error = isinstance(summary_obj, dict) and summary_obj.get("ok") is False
+    if not is_error and structured.get("errors") and isinstance(summary_obj, dict):
+        # Empty inventory after manifest fetch failures is a hard failure too.
+        if summary_obj.get("partial") and not (summary_obj.get("key_dependencies") or []):
+            is_error = True
     try:
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
             structuredContent=structured,
             meta=RESULT_META,
+            isError=is_error,
         )
     except Exception:
         return {
             "content": [{"type": "text", "text": text}],
             "structuredContent": structured,
             "_meta": RESULT_META,
+            "isError": is_error,
         }

@@ -1767,6 +1767,7 @@ def inventory_tech_stack(
 
         # Read dependency manifests, infra evidence, and sample sources for imports.
         texts: dict[str, str] = {}
+        fetch_errors: list[str] = []
         dep_paths = [p for p in manifests if _is_dep_manifest_path(p)][:25]
         infra_paths = [
             p for p in manifests if _is_infra_evidence_path(p) and p not in dep_paths
@@ -1777,18 +1778,19 @@ def inventory_tech_stack(
                 infra_paths.append(path)
             if len(infra_paths) >= 20:
                 break
-        for path in dep_paths + infra_paths:
+
+        def _fetch(path: str) -> None:
             try:
                 texts[path] = client.get_file_content(owner, repo, path, ref=ref_name)
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001
+                fetch_errors.append(f"Failed to fetch `{path}`: {exc}")
+
+        for path in dep_paths + infra_paths:
+            _fetch(path)
         for path in _select_source_samples(paths):
             if path in texts:
                 continue
-            try:
-                texts[path] = client.get_file_content(owner, repo, path, ref=ref_name)
-            except Exception:
-                continue
+            _fetch(path)
 
         detected = _detect_from_paths_and_text(paths, texts)
 
@@ -1825,6 +1827,24 @@ def inventory_tech_stack(
                     recommendation="Ensure package manifests are committed for reproducible builds.",
                 )
             )
+        elif dep_paths and not any(p in texts for p in dep_paths):
+            findings.append(
+                finding(
+                    tool=TOOL,
+                    fid="deps:fetch_failed",
+                    category="dependencies",
+                    severity=Severity.HIGH,
+                    title="Dependency manifests could not be fetched",
+                    detail=(
+                        "Manifest paths were found in the tree, but every content fetch failed "
+                        "(auth, rate limit, or network). Dependencies were not assessed."
+                    ),
+                    recommendation=(
+                        "Retry with a GitHub token, or wait for rate-limit reset, then re-run "
+                        "inventory_tech_stack."
+                    ),
+                )
+            )
         if "docker" in detected["cloud_infra"]:
             findings.append(
                 finding(
@@ -1839,8 +1859,11 @@ def inventory_tech_stack(
 
         topics = list(meta.get("topics") or [])
         manifests_capped = manifests[:80]
+        dep_fetch_failed = bool(dep_paths) and not any(p in texts for p in dep_paths)
+        partial = bool(fetch_errors) or dep_fetch_failed
         summary = {
-            "ok": True,
+            "ok": not dep_fetch_failed,
+            "partial": partial,
             "full_name": meta.get("full_name") or f"{owner}/{repo}",
             "primary_language": meta.get("language"),
             "languages": languages,
@@ -1860,6 +1883,8 @@ def inventory_tech_stack(
         if len(topics) > 80:
             summary["topics_total"] = len(topics)
             summary["topics_truncated"] = True
-        return finish_result(TOOL, summary, findings)
+        # Cap error strings so presentation stays readable.
+        errors = fetch_errors[:20]
+        return finish_result(TOOL, summary, findings, errors=errors or None)
     except Exception as exc:  # noqa: BLE001
         return safe_tool_error(TOOL, exc)

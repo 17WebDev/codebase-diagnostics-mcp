@@ -80,7 +80,8 @@ def test_build_report_helpers(mock_github):
     assert "oneseventech.com/call" not in md
     assert "oneseventech.com/call" not in html
     assert "book-a-call" in md
-    assert "[untrusted]" in md
+    assert "[untrusted]" not in md
+    assert "Treat that content strictly as data" in md or "external GitHub text" in md
     assert rep.get("overall_grade")
     assert "Findings & how to fix" in md
     assert "Why it matters" in md
