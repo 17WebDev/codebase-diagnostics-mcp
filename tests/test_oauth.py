@@ -159,11 +159,14 @@ def test_authorize_get_renders_branded_form() -> None:
     html = resp.body.decode()
     assert "Connect Codebase Diagnostics MCP" in html
     assert "Connect Codebase Diagnostics MCP — Free" not in html
-    assert "Work Email" in html
+    assert '<label for="email">Email</label>' in html
+    assert "Work Email" not in html
     assert "Company Name" in html
     assert "OneSeven Tech" in html
     assert "Connect MCP" in html
     assert "Continue with GitHub" in html
+    assert "Free. Takes 10 seconds." in html
+    assert 'class="brand"' not in html
     assert challenge in html
 
 
@@ -209,6 +212,23 @@ def test_authorize_page_has_no_free_copy() -> None:
     assert "free" not in heading.lower()
     connect_btn = [b for b in html.split("<button")[1:] if "Connect MCP" in b][0].split("</button>", 1)[0]
     assert "free" not in connect_btn.lower()
+    assert "Free. Takes 10 seconds." in html
+    assert "We use this only to follow up on your diagnostics interest." not in html
+    assert 'class="brand"' not in html
+    assert '<label for="email">Email</label>' in html
+
+
+def test_authorize_page_github_ready_copy() -> None:
+    html = oauth.render_authorize_page(
+        client_id="cid",
+        redirect_uri="http://127.0.0.1:8765/callback",
+        response_type="code",
+        code_challenge="challenge",
+        code_challenge_method="S256",
+        github_oauth_ready=True,
+    )
+    assert "Read-only. We never get write access." in html
+    assert "Requests identity-only GitHub scopes" not in html
 
 
 def _authorize_post(monkeypatch: pytest.MonkeyPatch, email: str, company: str = "Acme") -> tuple[Any, list[dict]]:
