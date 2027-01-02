@@ -104,7 +104,7 @@ CODEBASE_DIAGNOSTICS_LOCAL=1 codebase-diagnostics-mcp
 
 ## Privacy (registration)
 
-OneSeven Tech receives email, company, optional name, package version, product (`codebase-diagnostics`), and signup source so we can follow up — never GitHub tokens, repository contents, or findings. See the [Privacy Policy](https://www.oneseventech.com/privacy-policy).
+CRM / lead capture receives email, company, optional name, package version, product (`codebase-diagnostics`), and signup source so we can follow up — not GitHub tokens, repository contents, or findings. On the **hosted** MCP server, GitHub OAuth tokens and repository contents are handled in-process to run diagnostics; findings stay in your MCP session and any reports you generate. See the [Privacy Policy](https://www.oneseventech.com/privacy-policy).
 
 ## License
 

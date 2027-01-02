@@ -282,16 +282,21 @@ def parse_owner_repo(value: str) -> tuple[str, str]:
     return validate_owner_repo(match.group(1), match.group(2))
 
 
-def resolve_token(token: str | None = None, *, identity: str | None = None) -> str | None:
+def resolve_token(
+    token: str | None = None,
+    *,
+    identity: str | None = None,
+    sid: str | None = None,
+) -> str | None:
     """Resolve a GitHub token without logging or returning secrets to callers beyond use.
 
-    Preference for this helper: explicit ``token`` → session-bound GitHub OAuth
-    token for a GitHub-only ``identity`` (``github:<user_id>``) → (remote mode
-    only) ``HOSTED_GITHUB_PUBLIC_TOKEN`` → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env
-    (local CLI / non-hosted only).
+    Preference for this helper: explicit ``token`` → GitHub OAuth token for
+    ``identity`` + sign-in ``sid`` → (remote mode only) ``HOSTED_GITHUB_PUBLIC_TOKEN``
+    → ``GITHUB_TOKEN`` / ``GH_TOKEN`` env (local CLI / non-hosted only).
 
-    ``client_from_session`` inserts a session-saved connection token after the
-    explicit tool ``token`` and before OAuth / hosted fallbacks.
+    ``client_from_session`` inserts a session-saved **explicit** connection token
+    after the tool ``token`` and before OAuth / hosted fallbacks. OAuth and hosted
+    tokens are never persisted in plain text on the session.
 
     In hosted remote mode (``MCP_REMOTE_MODE``), ``GITHUB_TOKEN`` / ``GH_TOKEN``
     stay disabled so users cannot inherit a general server-level token. The
@@ -301,11 +306,11 @@ def resolve_token(token: str | None = None, *, identity: str | None = None) -> s
     """
     if token and str(token).strip():
         return str(token).strip()
-    if identity:
+    if identity and sid:
         try:
             from .github_oauth import get_github_token_for_identity
 
-            oauth_token = get_github_token_for_identity(identity)
+            oauth_token = get_github_token_for_identity(identity, sid=sid)
             if oauth_token:
                 return oauth_token
         except Exception:
@@ -572,51 +577,46 @@ class GitHubClient:
 def client_from_session(token: str | None = None) -> GitHubClient:
     """Build a client using explicit, session-saved, OAuth, hosted, or env token.
 
-    Order: explicit tool ``token`` → session-saved connection token → GitHub
-    OAuth identity token (``repo``-scoped) → ``HOSTED_GITHUB_PUBLIC_TOKEN``
-    (remote only) / ``GITHUB_TOKEN`` / ``GH_TOKEN`` (local only).
+    Order: explicit tool ``token`` → session-saved **explicit** token → GitHub
+    OAuth token for this sign-in ``sid`` (``repo``-scoped) →
+    ``HOSTED_GITHUB_PUBLIC_TOKEN`` (remote only) / ``GITHUB_TOKEN`` /
+    ``GH_TOKEN`` (local only).
+
+    OAuth and hosted public tokens are re-resolved each call (never kept plain
+    in ``session.connection``).
+
+    In remote mode, every path that is **not** a confirmed ``repo``-scoped GitHub
+    OAuth token sets ``suggest_github_signin`` so private-repo 404s tell users to
+    sign in with GitHub (or pass a read-only token).
     """
     from . import state
 
     sess = state.get_session()
-    # Token lookup uses the stable principal only (github:<id>).
-    # Session binding uses oauth_sub (sid:…); never use sid or oauth_email for
-    # the GitHub token store — email-form identities must not resolve stored
-    # GitHub OAuth tokens even when the addresses match.
+    remote = state.is_remote_mode()
+    # Principal is github:<id> or email:<addr>. Session lock is oauth_sub (sid:…).
     identity = sess.oauth_principal or (
         sess.oauth_sub if state.is_github_oauth_subject(sess.oauth_sub) else None
     )
-    email_principal = bool(identity) and str(identity).startswith("email:")
+    sid = sess.oauth_sub if sess.oauth_sub and str(sess.oauth_sub).startswith("sid:") else None
     github_principal = bool(identity) and state.is_github_oauth_subject(identity)
     conn = sess.connection
     if token:
-        return GitHubClient(token, suggest_github_signin=email_principal)
-    # A token saved on the session (e.g. from a prior tool call) beats OAuth and
-    # the hosted public-repo fallback so a one-shot private-capable token sticks.
+        return GitHubClient(token, suggest_github_signin=remote)
+    # Only reuse tokens the user explicitly passed on a prior tool call.
     if isinstance(conn, dict):
+        kind = str(conn.get("token_kind") or "").strip().lower()
         saved = conn.get("token")
-        if saved and str(saved).strip():
-            kind = str(conn.get("token_kind") or "").strip().lower()
-            return GitHubClient(
-                str(saved).strip(),
-                user_oauth=kind == "user_oauth" or looks_like_user_oauth_token(str(saved)),
-                suggest_github_signin=False,
-            )
-    if isinstance(conn, GitHubClient) and conn.token:
-        return conn
-    if identity:
-        # Only treat a real stored OAuth grant as user_oauth. resolve_token() would
-        # fall through to HOSTED_GITHUB_PUBLIC_TOKEN for email / legacy identity-only
-        # grants — that must not be marked as a user OAuth token.
+        if kind == "explicit" and saved and str(saved).strip():
+            return GitHubClient(str(saved).strip(), suggest_github_signin=remote)
+    if identity and sid and github_principal:
         try:
             from .github_oauth import get_github_token_for_identity
 
-            oauth_tok = get_github_token_for_identity(identity)
+            oauth_tok = get_github_token_for_identity(identity, sid=sid)
         except Exception:
             oauth_tok = None
         if oauth_tok:
+            # Confirmed repo-scoped GitHub OAuth for this sign-in only.
             return GitHubClient(oauth_tok, user_oauth=True, suggest_github_signin=False)
-    # Hosted public PAT / unauthenticated: email users (and GitHub users who still
-    # need to re-consent for ``repo``) get sign-in guidance on private 404s.
-    suggest = email_principal or github_principal or not identity
-    return GitHubClient(suggest_github_signin=suggest and state.is_remote_mode())
+    # Hosted public PAT, unauthenticated, legacy identity-only OAuth, etc.
+    return GitHubClient(suggest_github_signin=remote)

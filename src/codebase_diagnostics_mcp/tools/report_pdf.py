@@ -1604,9 +1604,9 @@ def build_pdf(rep: dict[str, Any], link: str, path: Path) -> None:
             fl["CTABox"](link, headline),
             Spacer(1, SPACE_XS),
             Paragraph(
-                "Prepared by OneSeven Tech for leadership sharing. This assessment used "
-                "read-only GitHub access and did not change any repository contents. "
-                "Book a call: https://www.oneseventech.com/book-a-call",
+                "Prepared by OneSeven Tech for leadership sharing. This assessment read "
+                "GitHub repository data for diagnostics and did not change any repository "
+                "contents. Book a call: https://www.oneseventech.com/book-a-call",
                 disc,
             ),
         ]

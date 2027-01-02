@@ -321,7 +321,7 @@ def to_markdown(rep: dict[str, Any]) -> str:
     lines = [
         "# Codebase Risk & Delivery Executive Brief",
         "",
-        f"_Prepared with the {GENERATOR} (read-only GitHub scan)._",
+        f"_Prepared with the {GENERATOR} (GitHub diagnostics scan; no repository changes)._",
         "",
         f"_{UNTRUSTED_DATA_INSTRUCTION}_",
         "",

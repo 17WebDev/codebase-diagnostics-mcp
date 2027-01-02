@@ -754,6 +754,7 @@ class AuthCode:
     scope: str = "mcp"
     resource: str | None = None
     sub: str = ""
+    sid: str = ""
     auth_method: str = "email"
     email_verified: bool = False
     expires_at: float = field(default_factory=lambda: time.time() + AUTH_CODE_TTL_SECONDS)
@@ -771,6 +772,7 @@ class AuthCode:
             "scope": self.scope,
             "resource": self.resource,
             "sub": self.sub,
+            "sid": self.sid,
             "auth_method": self.auth_method,
             "email_verified": self.email_verified,
             "expires_at": self.expires_at,
@@ -795,15 +797,23 @@ def create_authorization_code(
     scope: str | None = None,
     resource: str | None = None,
     sub: str | None = None,
+    sid: str | None = None,
     auth_method: str = "email",
     email_verified: bool = False,
 ) -> AuthCode:
+    from .state import new_oauth_sid
+
     normalized = normalize_email(email)
     method = (auth_method or "email").strip().lower() or "email"
     verified = bool(email_verified) if method == "github" else False
     subject = (sub or "").strip() or (
         normalized if method == "github" else _default_email_subject(normalized)
     )
+    # Mint sid at authorize time so GitHub tokens can bind to this exact sign-in
+    # before the auth code is exchanged for an access token.
+    sign_in_id = (sid or "").strip() or new_oauth_sid()
+    if not sign_in_id.startswith("sid:"):
+        sign_in_id = f"sid:{sign_in_id}"
     auth = AuthCode(
         code=secrets.token_urlsafe(AUTH_CODE_BYTES),
         client_id=client_id,
@@ -816,6 +826,7 @@ def create_authorization_code(
         scope=(scope or "mcp").strip() or "mcp",
         resource=resource,
         sub=subject,
+        sid=sign_in_id,
         auth_method=method,
         email_verified=verified,
     )

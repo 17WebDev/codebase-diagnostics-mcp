@@ -251,6 +251,7 @@ def test_email_sign_in_cannot_take_over_github_session(monkeypatch: pytest.Monke
     github_oauth.reset_github_oauth_for_tests()
     github_oauth.store_github_token(
         identity="github:99",
+        sid=state.new_oauth_sid(),
         access_token="gho_victim_github_token",
         scope="repo read:user user:email",
         github_id=99,

@@ -133,9 +133,10 @@ class PendingGitHubLogin:
 
 @dataclass
 class StoredGitHubToken:
-    """GitHub access token bound to a GitHub-only subject (``github:<user_id>``)."""
+    """GitHub access token bound to one MCP sign-in session (``sid``) + GitHub subject."""
 
     identity: str
+    sid: str
     access_token_enc: str
     token_type: str = "bearer"
     scope: str = ""
@@ -228,15 +229,14 @@ def peek_pending_login(state: str) -> PendingGitHubLogin | None:
         return _pending.get(state)
 
 
-def github_token_store_key(
+def github_token_identity_key(
     *,
     github_id: int | None = None,
     identity: str | None = None,
 ) -> str | None:
-    """Return the token-store key for a GitHub-only subject, or ``None``.
+    """Return the GitHub principal key (``github:<user_id>``), or ``None``.
 
-    Tokens are keyed exclusively by ``github:<user_id>``. Raw emails and
-    ``email:`` subjects never address the store.
+    Raw emails and ``email:`` subjects never address the store.
     """
     if github_id is not None:
         try:
@@ -248,9 +248,23 @@ def github_token_store_key(
     return None
 
 
+# Back-compat alias for older call sites / tests.
+github_token_store_key = github_token_identity_key
+
+
+def _normalize_sid(sid: str | None) -> str | None:
+    value = (sid or "").strip()
+    if not value:
+        return None
+    if not value.startswith("sid:"):
+        value = f"sid:{value}"
+    return value
+
+
 def store_github_token(
     *,
     identity: str = "",
+    sid: str,
     access_token: str,
     token_type: str = "bearer",
     scope: str = "",
@@ -259,8 +273,15 @@ def store_github_token(
     email: str = "",
     company: str = "",
 ) -> None:
-    identity_key = github_token_store_key(github_id=github_id, identity=identity)
-    if not identity_key or not access_token:
+    """Encrypt and store a GitHub token bound to one MCP sign-in ``sid``.
+
+    Tokens are keyed by ``sid`` (not shared across connectors / re-sign-ins for
+    the same GitHub user). ``scope`` must be the scopes GitHub actually granted;
+    an empty scope means nothing was confirmed and ``repo`` is not treated as granted.
+    """
+    identity_key = github_token_identity_key(github_id=github_id, identity=identity)
+    sid_key = _normalize_sid(sid)
+    if not identity_key or not sid_key or not access_token:
         return
     gh_id = github_id
     if gh_id is None and identity_key.startswith("github:"):
@@ -270,6 +291,7 @@ def store_github_token(
             gh_id = None
     record = StoredGitHubToken(
         identity=identity_key,
+        sid=sid_key,
         access_token_enc=encrypt_token(access_token),
         token_type=token_type,
         scope=scope,
@@ -280,52 +302,64 @@ def store_github_token(
     )
     with _lock:
         _purge_tokens()
-        _tokens[identity_key] = record
+        _tokens[sid_key] = record
 
 
 def get_github_token_for_identity(
     identity: str | None,
     *,
+    sid: str | None = None,
     require_repo: bool = True,
 ) -> str | None:
-    """Resolve a stored GitHub token.
+    """Resolve a stored GitHub token for this sign-in session.
 
-    Only GitHub-verified subjects (``github:<user_id>``) succeed. Email-form
-    identities — including a raw email that happens to match a GitHub account —
-    always return ``None``.
+    Requires both a GitHub principal (``github:<user_id>``) and the session
+    ``sid`` that stored the token. Email-form identities always return ``None``.
 
-    When ``require_repo`` is true (default), identity-only legacy grants without
-    ``repo`` are ignored so the user must re-consent to unlock private repos.
+    When ``require_repo`` is true (default), grants without confirmed ``repo``
+    (including empty / missing scope reports) are ignored.
     """
-    key = github_token_store_key(identity=identity)
-    if not key:
+    identity_key = github_token_identity_key(identity=identity)
+    sid_key = _normalize_sid(sid)
+    if not identity_key or not sid_key:
         return None
     with _lock:
         _purge_tokens()
-        row = _tokens.get(key)
+        row = _tokens.get(sid_key)
     if row is None:
+        return None
+    if row.identity != identity_key or row.sid != sid_key:
         return None
     if require_repo and not scopes_include_repo(row.scope):
         return None
     return decrypt_token(row.access_token_enc)
 
 
-def peek_github_token_meta(identity: str | None) -> dict[str, Any] | None:
-    key = github_token_store_key(identity=identity)
-    if not key:
+def peek_github_token_meta(
+    identity: str | None = None,
+    *,
+    sid: str | None = None,
+) -> dict[str, Any] | None:
+    sid_key = _normalize_sid(sid)
+    identity_key = github_token_identity_key(identity=identity) if identity else None
+    if not sid_key:
         return None
     with _lock:
-        row = _tokens.get(key)
+        row = _tokens.get(sid_key)
     if row is None:
+        return None
+    if identity_key and row.identity != identity_key:
         return None
     return {
         "identity": row.identity,
+        "sid": row.sid,
         "github_login": row.github_login,
         "github_id": row.github_id,
         "email": row.email,
         "company": row.company,
         "scope": row.scope,
         "has_token": True,
+        "expires_at": row.expires_at,
     }
 
 
@@ -420,7 +454,12 @@ async def exchange_github_code(code: str, *, code_verifier: str) -> dict[str, An
     return data
 
 
-async def github_api_get(path: str, access_token: str) -> Any:
+async def github_api_get(
+    path: str,
+    access_token: str,
+    *,
+    with_headers: bool = False,
+) -> Any:
     headers = {
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {access_token}",
@@ -431,12 +470,16 @@ async def github_api_get(path: str, access_token: str) -> Any:
         resp = await client.get(path, headers=headers)
     if resp.status_code >= 400:
         raise RuntimeError(f"GitHub API {path} failed (HTTP {resp.status_code}).")
-    return resp.json()
+    data = resp.json()
+    if with_headers:
+        return data, resp.headers
+    return data
 
 
 async def resolve_github_identity(access_token: str) -> dict[str, Any]:
-    """Fetch login, primary email, and a company/org label (read-only)."""
-    user = await github_api_get("/user", access_token)
+    """Fetch login, primary email, company/org label, and granted OAuth scopes."""
+    user, user_headers = await github_api_get("/user", access_token, with_headers=True)
+    header_scopes = user_headers.get("X-OAuth-Scopes") or user_headers.get("x-oauth-scopes") or ""
     emails: list[Any] = []
     try:
         emails = await github_api_get("/user/emails", access_token)
@@ -472,6 +515,7 @@ async def resolve_github_identity(access_token: str) -> dict[str, Any]:
         "email": email,
         "company": company,
         "name": user.get("name"),
+        "oauth_scopes": header_scopes,
     }
 
 
@@ -532,13 +576,15 @@ async def complete_github_callback(
     access_token = str(token_resp.get("access_token") or "")
     if not access_token:
         raise RuntimeError("GitHub did not return an access token.")
-    # Prefer the token response ``scope`` field; callers may also pass X-OAuth-Scopes.
+    identity = await resolve_github_identity(access_token)
+    # Confirmed grants only: token JSON scope, exchange X-OAuth-Scopes, and /user
+    # X-OAuth-Scopes. Missing/empty means NOT granted (never assume DEFAULT_SCOPES).
     granted_scope = normalize_granted_scopes(
         token_resp.get("scope"),
         token_resp.get("x_oauth_scopes"),
         token_resp.get("X-OAuth-Scopes"),
+        identity.get("oauth_scopes"),
     )
-    identity = await resolve_github_identity(access_token)
     email = normalize_email(str(identity.get("email") or ""))
     company = str(identity.get("company") or "GitHub").strip()
     login = str(identity.get("login") or "")
@@ -550,17 +596,6 @@ async def complete_github_callback(
         raise RuntimeError(
             "GitHub account has no verified email. Add a verified email on GitHub or use email sign-in."
         )
-
-    store_github_token(
-        identity=github_sub,
-        access_token=access_token,
-        token_type=str(token_resp.get("token_type") or "bearer"),
-        scope=granted_scope or normalize_granted_scopes(github_oauth_scopes()),
-        github_login=login,
-        github_id=github_id,
-        email=email,
-        company=company,
-    )
 
     # Build GitHub-enriched lead payload (email/org + login) for the HTTPS webhook.
     enriched = github_lead_payload(
@@ -661,6 +696,18 @@ async def complete_github_callback(
         sub=github_sub,
         auth_method="github",
         email_verified=True,
+    )
+    # Bind the GitHub token to this auth code's sid so only this sign-in can use it.
+    store_github_token(
+        identity=github_sub,
+        sid=auth.sid,
+        access_token=access_token,
+        token_type=str(token_resp.get("token_type") or "bearer"),
+        scope=granted_scope,
+        github_login=login,
+        github_id=github_id,
+        email=email,
+        company=company,
     )
     redirect_url = build_authorize_redirect(
         pending.redirect_uri, code=auth.code, state=pending.mcp_state
